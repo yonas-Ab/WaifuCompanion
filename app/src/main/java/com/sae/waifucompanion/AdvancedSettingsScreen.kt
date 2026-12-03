@@ -1,7 +1,6 @@
 package com.sae.waifucompanion
 
 import android.Manifest
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -17,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -24,10 +24,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,29 +38,49 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun AdvancedSettingsScreen(repository: SettingsRepository) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     val isDarkTheme by repository.isDarkThemeFlow.collectAsState(initial = true)
     val keepScreenOn by repository.keepScreenOnFlow.collectAsState(initial = false)
+    val overlayOpacity by repository.overlayOpacityFlow.collectAsState(initial = 1.0f)
+    val overlayPassThrough by repository.overlayPassThroughFlow.collectAsState(initial = false)
+    val autoOverlayOnMinimize by repository.autoOverlayOnMinimizeFlow.collectAsState(initial = false)
+    val isOverlayRunning by FloatingWaifuService.isRunning.collectAsState()
 
     var hasAudioPermission by remember {
         mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    var hasNotificationPermission by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED
+            } else {
+                true
+            }
         )
     }
 
     var hasOverlayPermission by remember {
-        mutableStateOf(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(context) else true
-        )
+        mutableStateOf(Settings.canDrawOverlays(context))
     }
 
     val audioPermissionLauncher = rememberLauncherForActivityResult(
@@ -68,138 +89,314 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
         hasAudioPermission = granted
     }
 
-    LaunchedEffect(Unit) {
-        hasAudioPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        hasOverlayPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) Settings.canDrawOverlays(context) else true
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasNotificationPermission = granted
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasAudioPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                hasNotificationPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                } else {
+                    true
+                }
+                hasOverlayPermission = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("Advanced Settings & Permissions", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text(
+                "Advanced Settings & Permissions",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
 
-        // Runtime Permissions Card
-        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("Runtime Permissions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-
-                // Record Audio Permission
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Microphone Access", fontWeight = FontWeight.Medium)
-                        Text("Required for voice talk with Sae", style = MaterialTheme.typography.bodySmall)
-                    }
-                    Switch(
-                        checked = hasAudioPermission,
-                        onCheckedChange = {
-                            if (!hasAudioPermission) {
-                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
-                        }
+            // Runtime Permissions Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text(
+                        "Runtime Permissions",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
                     )
-                }
 
-                // Overlay Permission
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("System Alert Window", fontWeight = FontWeight.Medium)
-                        Text("Required for floating transparent waifu", style = MaterialTheme.typography.bodySmall)
+                    // Record Audio Permission
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Microphone Access", fontWeight = FontWeight.Medium)
+                            Text("Required for voice talk with Sae", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = hasAudioPermission,
+                            onCheckedChange = {
+                                if (!hasAudioPermission) {
+                                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                }
+                            },
+                            modifier = Modifier.testTag("switch_audio_permission")
+                        )
                     }
-                    Switch(
-                        checked = hasOverlayPermission,
-                        onCheckedChange = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-                                val intent = Intent(
-                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                    Uri.parse("package:${context.packageName}")
+
+                    // Notifications Permission (Android 13+)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Overlay Notifications", fontWeight = FontWeight.Medium)
+                                Text(
+                                    "Shows foreground controls & unlock action",
+                                    style = MaterialTheme.typography.bodySmall
                                 )
-                                context.startActivity(intent)
                             }
+                            Switch(
+                                checked = hasNotificationPermission,
+                                onCheckedChange = {
+                                    if (!hasNotificationPermission) {
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                },
+                                modifier = Modifier.testTag("switch_notification_permission")
+                            )
                         }
-                    )
-                }
-            }
-        }
-
-        // Appearance & Display Preferences
-        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text("Companion Preferences", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Dark Mode Shell")
-                    Switch(
-                        checked = isDarkTheme,
-                        onCheckedChange = { scope.launch { repository.setDarkTheme(it) } }
-                    )
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Keep Screen On")
-                        Text("Prevent sleep while interacting with Sae", style = MaterialTheme.typography.bodySmall)
                     }
-                    Switch(
-                        checked = keepScreenOn,
-                        onCheckedChange = { scope.launch { repository.setKeepScreenOn(it) } }
-                    )
+
+                    // Overlay Permission
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Display Over Other Apps", fontWeight = FontWeight.Medium)
+                            Text("Required for floating transparent waifu", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = hasOverlayPermission,
+                            onCheckedChange = {
+                                if (!Settings.canDrawOverlays(context)) {
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    context.startActivity(intent)
+                                }
+                            },
+                            modifier = Modifier.testTag("switch_overlay_permission")
+                        )
+                    }
                 }
             }
-        }
 
-        // Floating Overlay Action Card
-        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Floating Companion Service", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Spawn a transparent, draggable avatar layer directly over your Android home screen.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(context)) {
-                                val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-                                context.startActivity(intent)
+            // Appearance & Display Preferences
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Text(
+                        "Companion Preferences",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Dark Mode Shell")
+                        Switch(
+                            checked = isDarkTheme,
+                            onCheckedChange = { scope.launch { repository.setDarkTheme(it) } },
+                            modifier = Modifier.testTag("switch_dark_theme")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Keep Screen On")
+                            Text("Prevent sleep while interacting with Sae", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = keepScreenOn,
+                            onCheckedChange = { scope.launch { repository.setKeepScreenOn(it) } },
+                            modifier = Modifier.testTag("switch_keep_screen_on")
+                        )
+                    }
+                }
+            }
+
+            // Floating Overlay Controls & Behavior
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Floating Companion Overlay",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (isOverlayRunning) "Active" else "Stopped",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isOverlayRunning) {
+                                MaterialTheme.colorScheme.primary
                             } else {
-                                val serviceIntent = Intent(context, FloatingWaifuService::class.java)
-                                ContextCompat.startForegroundService(context, serviceIntent)
+                                MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.7f)
                             }
-                        }
-                    ) {
-                        Text("Launch Overlay")
+                        )
                     }
-                    Button(
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                        onClick = {
-                            val serviceIntent = Intent(context, FloatingWaifuService::class.java)
-                            context.stopService(serviceIntent)
+
+                    Text(
+                        "Spawn a transparent, draggable avatar layer directly over other apps.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Overlay Opacity", fontWeight = FontWeight.Medium)
+                            Text(
+                                "${(overlayOpacity * 100).roundToInt()}%",
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
+                        Slider(
+                            value = overlayOpacity,
+                            onValueChange = { value ->
+                                scope.launch { repository.setOverlayOpacity(value) }
+                            },
+                            valueRange = 0.35f..1.0f,
+                            modifier = Modifier.testTag("overlay_opacity_slider")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Stop Overlay")
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Lock Position (Pass-Through)", fontWeight = FontWeight.Medium)
+                            Text(
+                                "Taps go through Sae to apps behind her. Unlock here or from notification.",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(
+                            checked = overlayPassThrough,
+                            onCheckedChange = { scope.launch { repository.setOverlayPassThrough(it) } },
+                            modifier = Modifier.testTag("switch_overlay_pass_through")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-Launch When Minimized", fontWeight = FontWeight.Medium)
+                            Text(
+                                "Start floating overlay automatically when leaving the app",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(
+                            checked = autoOverlayOnMinimize,
+                            onCheckedChange = { scope.launch { repository.setAutoOverlayOnMinimize(it) } },
+                            modifier = Modifier.testTag("switch_auto_overlay")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(2.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("launch_overlay_button"),
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                                if (!Settings.canDrawOverlays(context)) {
+                                    val intent = Intent(
+                                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    context.startActivity(intent)
+                                } else {
+                                    val serviceIntent = Intent(context, FloatingWaifuService::class.java)
+                                    ContextCompat.startForegroundService(context, serviceIntent)
+                                }
+                            }
+                        ) {
+                            Text(if (isOverlayRunning) "Restart Overlay" else "Launch Overlay")
+                        }
+                        Button(
+                            enabled = isOverlayRunning,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("stop_overlay_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            onClick = {
+                                val serviceIntent = Intent(context, FloatingWaifuService::class.java)
+                                context.stopService(serviceIntent)
+                            }
+                        ) {
+                            Text("Stop Overlay")
+                        }
                     }
                 }
             }

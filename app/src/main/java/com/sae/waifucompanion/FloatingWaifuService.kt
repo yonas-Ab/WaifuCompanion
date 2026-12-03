@@ -31,6 +31,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -39,6 +43,7 @@ class FloatingWaifuService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private lateinit var windowManager: WindowManager
+    private lateinit var repository: SettingsRepository
     private var rootView: FrameLayout? = null
     private var webView: WebView? = null
     private var params: WindowManager.LayoutParams? = null
@@ -48,23 +53,31 @@ class FloatingWaifuService : Service() {
     private var normalWidth = 0
     private var normalHeight = 0
     private var isMinimized = false
+    private var isPassThrough = false
 
     companion object {
         const val ACTION_STOP_OVERLAY = "com.sae.waifucompanion.STOP_OVERLAY"
+        const val ACTION_UNLOCK_OVERLAY = "com.sae.waifucompanion.UNLOCK_OVERLAY"
         private const val NOTIFICATION_CHANNEL_ID = "sae_overlay_channel"
         private const val NOTIFICATION_ID = 4040
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        _isRunning.value = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        startForeground(NOTIFICATION_ID, buildNotification())
+        repository = SettingsRepository(applicationContext)
+        startForeground(NOTIFICATION_ID, buildNotification(isLocked = false))
         createFloatingView()
+        observeOverlaySettings()
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(isLocked: Boolean): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 NOTIFICATION_CHANNEL_ID,
@@ -85,22 +98,94 @@ class FloatingWaifuService : Service() {
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
 
-        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle("Sae AI Waifu Overlay")
-            .setContentText("Avatar is floating on your home screen.")
+            .setContentText(
+                if (isLocked) {
+                    "Overlay locked (touches pass through)."
+                } else {
+                    "Avatar is floating on your screen."
+                }
+            )
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(activityPendingIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Close Overlay", stopPendingIntent)
             .setOngoing(true)
-            .build()
+
+        if (isLocked) {
+            val unlockIntent = Intent(this, FloatingWaifuService::class.java).apply {
+                action = ACTION_UNLOCK_OVERLAY
+            }
+            val unlockPendingIntent = PendingIntent.getService(
+                this, 1, unlockIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            builder.addAction(android.R.drawable.ic_lock_idle_lock, "Unlock Touches", unlockPendingIntent)
+        }
+
+        return builder.build()
+    }
+
+    private fun refreshNotification() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification(isPassThrough))
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP_OVERLAY) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP_OVERLAY -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_UNLOCK_OVERLAY -> {
+                serviceScope.launch {
+                    repository.setOverlayPassThrough(false)
+                }
+            }
         }
         return START_STICKY
+    }
+
+    private fun observeOverlaySettings() {
+        serviceScope.launch {
+            repository.overlayOpacityFlow.collectLatest { opacity ->
+                val root = rootView ?: return@collectLatest
+                val windowParams = params ?: return@collectLatest
+                windowParams.alpha = opacity
+                if (root.isAttachedToWindow) {
+                    windowManager.updateViewLayout(root, windowParams)
+                }
+            }
+        }
+
+        serviceScope.launch {
+            repository.overlayPassThroughFlow.collectLatest { locked ->
+                isPassThrough = locked
+                applyPassThroughState(locked)
+                refreshNotification()
+            }
+        }
+    }
+
+    private fun applyPassThroughState(locked: Boolean) {
+        val root = rootView ?: return
+        val windowParams = params ?: return
+        if (locked) {
+            windowParams.flags = windowParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            if (!isMinimized) {
+                header?.visibility = View.GONE
+                resizeHandle?.visibility = View.GONE
+            }
+        } else {
+            windowParams.flags = windowParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            if (!isMinimized) {
+                header?.visibility = View.VISIBLE
+                resizeHandle?.visibility = View.VISIBLE
+            }
+        }
+        if (root.isAttachedToWindow) {
+            windowManager.updateViewLayout(root, windowParams)
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -153,10 +238,13 @@ class FloatingWaifuService : Service() {
             }
         }
         webView = web
-        root.addView(web, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT
-        ))
+        root.addView(
+            web,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
 
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -187,9 +275,14 @@ class FloatingWaifuService : Service() {
         }
         toolbar.addView(close, LinearLayout.LayoutParams(dp(48), dp(48)))
         header = toolbar
-        root.addView(toolbar, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, dp(48), Gravity.TOP
-        ))
+        root.addView(
+            toolbar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                dp(48),
+                Gravity.TOP
+            )
+        )
 
         val resize = ImageButton(this).apply {
             setImageResource(android.R.drawable.ic_menu_crop)
@@ -283,7 +376,6 @@ class FloatingWaifuService : Service() {
             windowManager.updateViewLayout(root, windowParams)
         }
 
-        // The minimized bubble can be dragged; a tap restores the full window.
         var miniDownX = 0f
         var miniDownY = 0f
         var miniWindowX = 0
@@ -304,8 +396,14 @@ class FloatingWaifuService : Service() {
                     val dy = (event.rawY - miniDownY).toInt()
                     if (abs(dx) > dp(6) || abs(dy) > dp(6)) miniMoved = true
                     if (miniMoved) {
-                        windowParams.x = (miniWindowX + dx).coerceIn(0, (metrics.widthPixels - windowParams.width).coerceAtLeast(0))
-                        windowParams.y = (miniWindowY + dy).coerceIn(0, (metrics.heightPixels - windowParams.height).coerceAtLeast(0))
+                        windowParams.x = (miniWindowX + dx).coerceIn(
+                            0,
+                            (metrics.widthPixels - windowParams.width).coerceAtLeast(0)
+                        )
+                        windowParams.y = (miniWindowY + dy).coerceIn(
+                            0,
+                            (metrics.heightPixels - windowParams.height).coerceAtLeast(0)
+                        )
                         windowManager.updateViewLayout(root, windowParams)
                     }
                     true
@@ -319,7 +417,6 @@ class FloatingWaifuService : Service() {
             }
         }
 
-        val repository = SettingsRepository(applicationContext)
         serviceScope.launch {
             val ip = repository.serverIpFlow.first()
             val port = repository.serverPortFlow.first()
@@ -334,8 +431,10 @@ class FloatingWaifuService : Service() {
         isMinimized = false
         root.background = null
         webView?.visibility = View.VISIBLE
-        header?.visibility = View.VISIBLE
-        resizeHandle?.visibility = View.VISIBLE
+        if (!isPassThrough) {
+            header?.visibility = View.VISIBLE
+            resizeHandle?.visibility = View.VISIBLE
+        }
         restoreButton?.visibility = View.GONE
         windowParams.width = normalWidth
         windowParams.height = normalHeight
@@ -352,6 +451,7 @@ class FloatingWaifuService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        _isRunning.value = false
         serviceScope.cancel()
         rootView?.let { if (it.isAttachedToWindow) windowManager.removeView(it) }
         webView?.destroy()

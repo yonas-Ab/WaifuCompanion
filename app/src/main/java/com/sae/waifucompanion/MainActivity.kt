@@ -1,7 +1,10 @@
 package com.sae.waifucompanion
 
+import android.content.Intent
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
@@ -36,8 +39,14 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.Wifi
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -48,6 +57,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,10 +70,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -88,7 +103,27 @@ class MainActivity : ComponentActivity() {
         setContent {
             val isDarkTheme by settingsRepository.isDarkThemeFlow.collectAsState(initial = true)
             val keepScreenOn by settingsRepository.keepScreenOnFlow.collectAsState(initial = false)
+            val autoOverlayOnMinimize by settingsRepository.autoOverlayOnMinimizeFlow.collectAsState(initial = false)
             var sharedWebView by remember { mutableStateOf<WebView?>(null) }
+            val lifecycleOwner = LocalLifecycleOwner.current
+
+            DisposableEffect(lifecycleOwner, autoOverlayOnMinimize) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_STOP &&
+                        autoOverlayOnMinimize &&
+                        !isChangingConfigurations &&
+                        Settings.canDrawOverlays(this@MainActivity) &&
+                        !FloatingWaifuService.isRunning.value
+                    ) {
+                        ContextCompat.startForegroundService(
+                            this@MainActivity,
+                            Intent(this@MainActivity, FloatingWaifuService::class.java)
+                        )
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
 
             LaunchedEffect(isDarkTheme) {
                 if (isDarkTheme) {
@@ -141,11 +176,13 @@ fun MainAppScaffold(
     onAttachWebView: (WebView) -> Unit,
     currentWebView: WebView?
 ) {
+    val context = LocalContext.current
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
     val ip by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
     val port by repository.serverPortFlow.collectAsState(initial = "8000")
+    val isOverlayRunning by FloatingWaifuService.isRunning.collectAsState()
     val currentTargetUrl = "http://$ip:$port"
     var reloadTrigger by remember { mutableLongStateOf(0L) }
     var isBottomBarHidden by remember { mutableStateOf(false) }
@@ -156,6 +193,34 @@ fun MainAppScaffold(
         NavigationItem.Console,
         NavigationItem.Advanced
     )
+
+    val navigateToTab: (String) -> Unit = { route ->
+        navController.navigate(route) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
+    val toggleFloatingOverlay: () -> Unit = {
+        if (isOverlayRunning) {
+            context.stopService(Intent(context, FloatingWaifuService::class.java))
+        } else if (!Settings.canDrawOverlays(context)) {
+            context.startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                )
+            )
+        } else {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, FloatingWaifuService::class.java)
+            )
+        }
+    }
 
     val isOnWaifuScreen = currentRoute == null || currentRoute == NavigationItem.Waifu.route
     LaunchedEffect(isOnWaifuScreen) {
@@ -204,7 +269,10 @@ fun MainAppScaffold(
                     WaifuDisplayScreen(
                         url = currentTargetUrl,
                         reloadTrigger = reloadTrigger,
-                        onWebViewCreated = onAttachWebView
+                        onWebViewCreated = onAttachWebView,
+                        onOpenConnectionSettings = {
+                            navigateToTab(NavigationItem.Connection.route)
+                        }
                     )
                 }
                 composable(NavigationItem.Connection.route) {
@@ -259,16 +327,11 @@ fun MainAppScaffold(
             CompactBottomNavigationBar(
                 navItems = navItems,
                 currentRoute = currentRoute,
-                showFullscreenToggle = isOnWaifuScreen,
-                onNavigate = { route ->
-                    navController.navigate(route) {
-                        popUpTo(navController.graph.findStartDestination().id) {
-                            saveState = true
-                        }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
-                },
+                showCompanionActions = isOnWaifuScreen,
+                isOverlayRunning = isOverlayRunning,
+                onNavigate = navigateToTab,
+                onReloadPage = { reloadTrigger = System.currentTimeMillis() },
+                onToggleOverlay = toggleFloatingOverlay,
                 onHideBottomBar = { isBottomBarHidden = true }
             )
         }
@@ -279,10 +342,15 @@ fun MainAppScaffold(
 private fun CompactBottomNavigationBar(
     navItems: List<NavigationItem>,
     currentRoute: String?,
-    showFullscreenToggle: Boolean,
+    showCompanionActions: Boolean,
+    isOverlayRunning: Boolean,
     onNavigate: (String) -> Unit,
+    onReloadPage: () -> Unit,
+    onToggleOverlay: () -> Unit,
     onHideBottomBar: () -> Unit
 ) {
+    var quickActionsExpanded by remember { mutableStateOf(false) }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         tonalElevation = 3.dp,
@@ -365,7 +433,71 @@ private fun CompactBottomNavigationBar(
                     }
                 }
 
-                if (showFullscreenToggle) {
+                if (showCompanionActions) {
+                    Box {
+                        IconButton(
+                            onClick = { quickActionsExpanded = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("quick_actions_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Companion quick actions",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = quickActionsExpanded,
+                            onDismissRequest = { quickActionsExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Reload Page") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Refresh, contentDescription = null)
+                                },
+                                onClick = {
+                                    quickActionsExpanded = false
+                                    onReloadPage()
+                                },
+                                modifier = Modifier.testTag("quick_action_reload")
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (isOverlayRunning) "Stop Floating Overlay" else "Pop Out Overlay"
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (isOverlayRunning) {
+                                            Icons.Default.StopCircle
+                                        } else {
+                                            Icons.Default.PictureInPictureAlt
+                                        },
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    quickActionsExpanded = false
+                                    onToggleOverlay()
+                                },
+                                modifier = Modifier.testTag("quick_action_overlay")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Hide Bottom Menu") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Fullscreen, contentDescription = null)
+                                },
+                                onClick = {
+                                    quickActionsExpanded = false
+                                    onHideBottomBar()
+                                },
+                                modifier = Modifier.testTag("quick_action_fullscreen")
+                            )
+                        }
+                    }
+
                     IconButton(
                         onClick = onHideBottomBar,
                         modifier = Modifier
@@ -383,4 +515,3 @@ private fun CompactBottomNavigationBar(
         }
     }
 }
-

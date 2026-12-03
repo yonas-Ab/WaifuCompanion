@@ -4,23 +4,48 @@ import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -29,13 +54,29 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
 
+sealed class ConnectionStatus {
+    data object Idle : ConnectionStatus()
+    data object Checking : ConnectionStatus()
+    data class Online(val detail: String, val latencyMs: Long) : ConnectionStatus()
+    data class Offline(val reason: String) : ConnectionStatus()
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionSettingsScreen(
     repository: SettingsRepository,
@@ -47,97 +88,416 @@ fun ConnectionSettingsScreen(
 
     val currentIp by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
     val currentPort by repository.serverPortFlow.collectAsState(initial = "8000")
+    val customPresets by repository.customPresetsFlow.collectAsState(initial = emptyList())
 
     var ipInput by remember { mutableStateOf(currentIp) }
     var portInput by remember { mutableStateOf(currentPort) }
+    var status by remember { mutableStateOf<ConnectionStatus>(ConnectionStatus.Idle) }
+    var showAddPresetDialog by remember { mutableStateOf(false) }
+    var newPresetName by remember { mutableStateOf("") }
+
+    fun runConnectionCheck(ip: String, port: String) {
+        scope.launch {
+            status = ConnectionStatus.Checking
+            status = testServerReachability(ip.trim(), port.trim())
+        }
+    }
 
     LaunchedEffect(currentIp, currentPort) {
         ipInput = currentIp
         portInput = currentPort
+        status = ConnectionStatus.Checking
+        status = testServerReachability(currentIp, currentPort)
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
-            .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = "Connection Configurations",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 600.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = ipInput,
-                    onValueChange = { ipInput = it },
-                    label = { Text("Server IP Address / Host") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+            Text(
+                text = "Connection Configurations",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
 
-                OutlinedTextField(
-                    value = portInput,
-                    onValueChange = { portInput = it },
-                    label = { Text("Port") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+            // Live Reachability Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
                 )
-
-                Button(
-                    onClick = {
-                        scope.launch {
-                            repository.saveServerSettings(ipInput, portInput)
-                            onReloadRequested()
-                            Toast.makeText(context, "Saved & Reloading: http://${ipInput}:${portInput}", Toast.LENGTH_SHORT).show()
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Save & Reload WebView")
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        when (val current = status) {
+                            is ConnectionStatus.Checking -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(24.dp),
+                                    strokeWidth = 2.5.dp
+                                )
+                                Column {
+                                    Text("Checking Server...", fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "http://${ipInput.trim()}:${portInput.trim()}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            is ConnectionStatus.Online -> {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = "Server online",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Column {
+                                    Text(
+                                        "Server Online (${current.latencyMs}ms)",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        current.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            is ConnectionStatus.Offline -> {
+                                Icon(
+                                    imageVector = Icons.Default.ErrorOutline,
+                                    contentDescription = "Server offline",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Column {
+                                    Text(
+                                        "Server Unreachable",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        current.reason,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            ConnectionStatus.Idle -> {
+                                Icon(
+                                    imageVector = Icons.Default.NetworkCheck,
+                                    contentDescription = "Connection check ready",
+                                    modifier = Modifier.size(26.dp)
+                                )
+                                Text("Ready to test", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = { runConnectionCheck(ipInput, portInput) },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("test_connection_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Test server connection"
+                        )
+                    }
                 }
             }
-        }
 
-        Spacer(modifier = Modifier.height(8.dp))
+            // IP & Port Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = ipInput,
+                        onValueChange = { ipInput = it },
+                        label = { Text("Server IP Address / Host") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("server_ip_input")
+                    )
 
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "Data Management",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                    onClick = {
-                        currentWebView?.let { webView ->
-                            webView.clearCache(true)
-                            webView.clearHistory()
-                            webView.clearFormData()
+                    OutlinedTextField(
+                        value = portInput,
+                        onValueChange = { portInput = it },
+                        label = { Text("Port") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("server_port_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                newPresetName = ""
+                                showAddPresetDialog = true
+                            },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("save_preset_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Save Preset")
                         }
-                        WebStorage.getInstance().deleteAllData()
-                        CookieManager.getInstance().removeAllCookies(null)
-                        CookieManager.getInstance().flush()
-                        Toast.makeText(context, "Cache, Cookies, and History cleared", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Clear Cache, Cookies, & Storage")
+
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    repository.saveServerSettings(ipInput, portInput)
+                                    onReloadRequested()
+                                    runConnectionCheck(ipInput, portInput)
+                                    Toast.makeText(
+                                        context,
+                                        "Saved & Reloading: http://${ipInput.trim()}:${portInput.trim()}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("save_reload_button")
+                        ) {
+                            Text("Save & Reload")
+                        }
+                    }
+                }
+            }
+
+            // Quick Presets Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Dns,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Quick Server Presets",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SettingsRepository.BUILT_IN_PRESETS.forEach { preset ->
+                            val isSelected = ipInput.trim() == preset.ip && portInput.trim() == preset.port
+                            AssistChip(
+                                onClick = {
+                                    ipInput = preset.ip
+                                    portInput = preset.port
+                                    scope.launch {
+                                        repository.saveServerSettings(preset.ip, preset.port)
+                                        onReloadRequested()
+                                        runConnectionCheck(preset.ip, preset.port)
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        "${preset.name} (${preset.ip}:${preset.port})",
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                modifier = Modifier.testTag("preset_${preset.id}")
+                            )
+                        }
+
+                        customPresets.forEach { preset ->
+                            val isSelected = ipInput.trim() == preset.ip && portInput.trim() == preset.port
+                            InputChip(
+                                selected = isSelected,
+                                onClick = {
+                                    ipInput = preset.ip
+                                    portInput = preset.port
+                                    scope.launch {
+                                        repository.saveServerSettings(preset.ip, preset.port)
+                                        onReloadRequested()
+                                        runConnectionCheck(preset.ip, preset.port)
+                                    }
+                                },
+                                label = { Text("${preset.name} (${preset.ip}:${preset.port})") },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Delete preset ${preset.name}",
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .clickable {
+                                                scope.launch { repository.removeCustomPreset(preset.id) }
+                                            }
+                                    )
+                                },
+                                modifier = Modifier.testTag("custom_preset_${preset.id}")
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Data Management Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Data Management",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        onClick = {
+                            currentWebView?.let { webView ->
+                                webView.clearCache(true)
+                                webView.clearHistory()
+                                webView.clearFormData()
+                            }
+                            WebStorage.getInstance().deleteAllData()
+                            CookieManager.getInstance().removeAllCookies(null)
+                            CookieManager.getInstance().flush()
+                            Toast.makeText(context, "Cache, Cookies, and History cleared", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("clear_cache_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Clear Cache, Cookies, & Storage")
+                    }
                 }
             }
         }
     }
+
+    if (showAddPresetDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddPresetDialog = false },
+            title = { Text("Save Server Preset") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Save ${ipInput.trim()}:${portInput.trim()} for quick switching:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = newPresetName,
+                        onValueChange = { newPresetName = it },
+                        label = { Text("Preset Name (e.g. Home PC)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("preset_name_input")
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val label = newPresetName.trim().ifEmpty { ipInput.trim() }
+                        scope.launch {
+                            repository.addCustomPreset(label, ipInput, portInput)
+                            showAddPresetDialog = false
+                            Toast.makeText(context, "Preset saved", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                ) {
+                    Text("Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddPresetDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
+
+private suspend fun testServerReachability(ip: String, portStr: String): ConnectionStatus =
+    withContext(Dispatchers.IO) {
+        val port = portStr.toIntOrNull()
+        if (ip.isBlank() || port == null || port !in 1..65535) {
+            return@withContext ConnectionStatus.Offline("Invalid host or port")
+        }
+        val start = System.currentTimeMillis()
+        try {
+            val url = URL("http://$ip:$port/")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+                requestMethod = "HEAD"
+                instanceFollowRedirects = true
+            }
+            val code = conn.responseCode
+            conn.disconnect()
+            val latency = System.currentTimeMillis() - start
+            ConnectionStatus.Online("HTTP $code at $ip:$port", latency)
+        } catch (httpEx: Exception) {
+            try {
+                Socket().use { socket ->
+                    socket.connect(InetSocketAddress(ip, port), 1800)
+                }
+                val latency = System.currentTimeMillis() - start
+                ConnectionStatus.Online("Socket reachable at $ip:$port", latency)
+            } catch (sockEx: Exception) {
+                ConnectionStatus.Offline(sockEx.localizedMessage ?: "Connection refused")
+            }
+        }
+    }
