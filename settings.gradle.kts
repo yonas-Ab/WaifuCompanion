@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SaeAICompanion"
+rootProject.name = "sae"
 include(":app", ":speech", ":network")
