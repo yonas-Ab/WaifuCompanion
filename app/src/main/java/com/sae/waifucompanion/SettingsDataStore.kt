@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.sae.network.SaeCoreConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -25,6 +26,10 @@ class SettingsRepository(private val context: Context) {
     companion object {
         val KEY_IP = stringPreferencesKey("server_ip")
         val KEY_PORT = stringPreferencesKey("server_port")
+        val KEY_SAECORE_HOST = stringPreferencesKey("saecore_host")
+        val KEY_SAECORE_PORT = stringPreferencesKey("saecore_port")
+        val KEY_SAECORE_TLS = booleanPreferencesKey("saecore_tls")
+        val KEY_SPEECH_ENGINE = stringPreferencesKey("speech_engine_id")
         val KEY_DARK_THEME = booleanPreferencesKey("is_dark_theme")
         val KEY_KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val KEY_OVERLAY_OPACITY = floatPreferencesKey("overlay_opacity")
@@ -52,6 +57,18 @@ class SettingsRepository(private val context: Context) {
 
     val serverIpFlow: Flow<String> = context.dataStore.data.map { it[KEY_IP] ?: "127.0.0.1" }
     val serverPortFlow: Flow<String> = context.dataStore.data.map { it[KEY_PORT] ?: "8000" }
+    val saeCoreHostFlow: Flow<String> = context.dataStore.data.map {
+        it[KEY_SAECORE_HOST] ?: SaeCoreConfig.DEFAULT_HOST
+    }
+    val saeCorePortFlow: Flow<String> = context.dataStore.data.map {
+        it[KEY_SAECORE_PORT] ?: SaeCoreConfig.DEFAULT_PORT.toString()
+    }
+    val saeCoreUseTlsFlow: Flow<Boolean> = context.dataStore.data.map {
+        it[KEY_SAECORE_TLS] ?: false
+    }
+    val selectedSpeechEngineFlow: Flow<String> = context.dataStore.data.map {
+        it[KEY_SPEECH_ENGINE] ?: "sherpa-onnx-zipformer"
+    }
     val isDarkThemeFlow: Flow<Boolean> = context.dataStore.data.map { it[KEY_DARK_THEME] ?: true }
     val keepScreenOnFlow: Flow<Boolean> = context.dataStore.data.map { it[KEY_KEEP_SCREEN_ON] ?: false }
     val overlayOpacityFlow: Flow<Float> = context.dataStore.data.map {
@@ -73,6 +90,18 @@ class SettingsRepository(private val context: Context) {
             it[KEY_IP] = ip.trim()
             it[KEY_PORT] = port.trim()
         }
+    }
+
+    suspend fun saveSaeCoreSettings(host: String, port: String, useTls: Boolean) {
+        context.dataStore.edit {
+            it[KEY_SAECORE_HOST] = host.trim().ifEmpty { SaeCoreConfig.DEFAULT_HOST }
+            it[KEY_SAECORE_PORT] = port.trim().ifEmpty { SaeCoreConfig.DEFAULT_PORT.toString() }
+            it[KEY_SAECORE_TLS] = useTls
+        }
+    }
+
+    suspend fun setSelectedSpeechEngine(engineId: String) {
+        context.dataStore.edit { it[KEY_SPEECH_ENGINE] = engineId }
     }
 
     suspend fun setDarkTheme(enabled: Boolean) {

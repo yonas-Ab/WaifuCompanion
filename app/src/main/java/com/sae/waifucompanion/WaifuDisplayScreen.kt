@@ -194,13 +194,8 @@ fun WaifuDisplayScreen(
 
                     webChromeClient = object : WebChromeClient() {
                         override fun onPermissionRequest(request: PermissionRequest?) {
-                            request?.let {
-                                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in it.resources) {
-                                    it.grant(arrayOf(PermissionRequest.RESOURCE_AUDIO_CAPTURE))
-                                } else {
-                                    it.grant(it.resources)
-                                }
-                            }
+                            // Native SpeechController owns microphone capture; do not auto-grant WebView mic.
+                            request?.deny()
                         }
 
                         override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -339,3 +334,30 @@ fun WaifuDisplayScreen(
         onDispose { webViewInstance?.stopLoading() }
     }
 }
+
+fun forwardSaeCoreResponseToWebView(
+    webView: WebView?,
+    messageId: String?,
+    userText: String,
+    assistantText: String
+) {
+    if (webView == null || assistantText.isBlank()) return
+    val payload = org.json.JSONObject().apply {
+        put("message_id", messageId ?: "")
+        put("user_text", userText)
+        put("text", assistantText)
+    }.toString()
+    val js = """
+        (function() {
+            var detail = $payload;
+            if (typeof window.onSaeCoreResponse === 'function') {
+                window.onSaeCoreResponse(detail);
+            }
+            window.dispatchEvent(new CustomEvent('sae:response', { detail: detail }));
+        })();
+    """.trimIndent()
+    webView.post {
+        webView.evaluateJavascript(js, null)
+    }
+}
+

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -45,11 +46,16 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.sae.network.SaeCoreClient
+import com.sae.speech.controller.SpeechController
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 @Composable
-fun AdvancedSettingsScreen(repository: SettingsRepository) {
+fun AdvancedSettingsScreen(
+    repository: SettingsRepository,
+    speechController: SpeechController
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -59,6 +65,8 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
     val overlayOpacity by repository.overlayOpacityFlow.collectAsState(initial = 1.0f)
     val overlayPassThrough by repository.overlayPassThroughFlow.collectAsState(initial = false)
     val autoOverlayOnMinimize by repository.autoOverlayOnMinimizeFlow.collectAsState(initial = false)
+    val serverIp by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
+    val serverPort by repository.serverPortFlow.collectAsState(initial = "8000")
     val isOverlayRunning by FloatingWaifuService.isRunning.collectAsState()
 
     var hasAudioPermission by remember {
@@ -136,6 +144,12 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                 fontWeight = FontWeight.Bold
             )
 
+            // Native STT Engine & Models
+            SpeechModelsSection(
+                speechController = speechController,
+                repository = repository
+            )
+
             // Runtime Permissions Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -148,7 +162,6 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                         fontWeight = FontWeight.SemiBold
                     )
 
-                    // Record Audio Permission
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -156,7 +169,7 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Microphone Access", fontWeight = FontWeight.Medium)
-                            Text("Required for voice talk with Sae", style = MaterialTheme.typography.bodySmall)
+                            Text("Required for native Hold-to-Talk speech recognition", style = MaterialTheme.typography.bodySmall)
                         }
                         Switch(
                             checked = hasAudioPermission,
@@ -169,7 +182,6 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                         )
                     }
 
-                    // Notifications Permission (Android 13+)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -195,7 +207,6 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                         }
                     }
 
-                    // Overlay Permission
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -294,7 +305,7 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                     }
 
                     Text(
-                        "Spawn a transparent, draggable avatar layer directly over other apps.",
+                        "Starts only when $serverIp:$serverPort is open and Sae is running. Closes automatically when you enter the main app.",
                         style = MaterialTheme.typography.bodySmall
                     )
 
@@ -346,7 +357,7 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Auto-Launch When Minimized", fontWeight = FontWeight.Medium)
                             Text(
-                                "Start floating overlay automatically when leaving the app",
+                                "Start floating overlay on minimize (only if Sae is running)",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
@@ -376,8 +387,21 @@ fun AdvancedSettingsScreen(repository: SettingsRepository) {
                                     )
                                     context.startActivity(intent)
                                 } else {
-                                    val serviceIntent = Intent(context, FloatingWaifuService::class.java)
-                                    ContextCompat.startForegroundService(context, serviceIntent)
+                                    scope.launch {
+                                        val portNum = serverPort.toIntOrNull()
+                                        val reachable = portNum != null &&
+                                            SaeCoreClient.isEndpointReachable(serverIp, portNum).isReachable
+                                        if (!reachable) {
+                                            Toast.makeText(
+                                                context,
+                                                "Cannot launch overlay: port $serverIp:$serverPort is closed or Sae is not running.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            return@launch
+                                        }
+                                        val serviceIntent = Intent(context, FloatingWaifuService::class.java)
+                                        ContextCompat.startForegroundService(context, serviceIntent)
+                                    }
                                 }
                             }
                         ) {

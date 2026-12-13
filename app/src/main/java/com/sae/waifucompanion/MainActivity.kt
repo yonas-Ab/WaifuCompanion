@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -64,6 +65,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,11 +81,18 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.sae.network.SaeCoreClient
+import com.sae.network.SaeCoreConfig
+import com.sae.speech.controller.SpeechController
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 sealed class NavigationItem(val route: String, val title: String, val icon: ImageVector) {
     object Waifu : NavigationItem("waifu", "Companion", Icons.Default.Face)
@@ -94,31 +103,74 @@ sealed class NavigationItem(val route: String, val title: String, val icon: Imag
 
 class MainActivity : ComponentActivity() {
     private lateinit var settingsRepository: SettingsRepository
+    private lateinit var speechController: SpeechController
+    private lateinit var saeCoreClient: SaeCoreClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         settingsRepository = SettingsRepository(applicationContext)
+        speechController = SpeechController(applicationContext)
+        saeCoreClient = SaeCoreClient()
 
         setContent {
             val isDarkTheme by settingsRepository.isDarkThemeFlow.collectAsState(initial = true)
             val keepScreenOn by settingsRepository.keepScreenOnFlow.collectAsState(initial = false)
             val autoOverlayOnMinimize by settingsRepository.autoOverlayOnMinimizeFlow.collectAsState(initial = false)
+            val selectedEngineId by settingsRepository.selectedSpeechEngineFlow.collectAsState(
+                initial = speechController.registry.defaultFactory().engineId
+            )
             var sharedWebView by remember { mutableStateOf<WebView?>(null) }
             val lifecycleOwner = LocalLifecycleOwner.current
 
+            LaunchedEffect(selectedEngineId) {
+                speechController.selectEngine(selectedEngineId)
+            }
+
+            LaunchedEffect(Unit) {
+                saeCoreClient.completedResponses.collectLatest { turn ->
+                    forwardSaeCoreResponseToWebView(
+                        webView = sharedWebView,
+                        messageId = turn.messageId,
+                        userText = turn.userText,
+                        assistantText = turn.assistantText
+                    )
+                }
+            }
+
             DisposableEffect(lifecycleOwner, autoOverlayOnMinimize) {
                 val observer = LifecycleEventObserver { _, event ->
-                    if (event == Lifecycle.Event.ON_STOP &&
-                        autoOverlayOnMinimize &&
-                        !isChangingConfigurations &&
-                        Settings.canDrawOverlays(this@MainActivity) &&
-                        !FloatingWaifuService.isRunning.value
-                    ) {
-                        ContextCompat.startForegroundService(
-                            this@MainActivity,
-                            Intent(this@MainActivity, FloatingWaifuService::class.java)
-                        )
+                    when (event) {
+                        Lifecycle.Event.ON_START -> {
+                            // Automatically close the floating window when entering the main app.
+                            if (FloatingWaifuService.isRunning.value) {
+                                stopService(Intent(this@MainActivity, FloatingWaifuService::class.java))
+                            }
+                        }
+                        Lifecycle.Event.ON_STOP -> {
+                            // Free microphone & inference RAM when leaving the foreground.
+                            speechController.releaseEngine()
+
+                            if (autoOverlayOnMinimize &&
+                                !isChangingConfigurations &&
+                                Settings.canDrawOverlays(this@MainActivity) &&
+                                !FloatingWaifuService.isRunning.value
+                            ) {
+                                lifecycleScope.launch {
+                                    val ip = settingsRepository.serverIpFlow.first()
+                                    val port = settingsRepository.serverPortFlow.first().toIntOrNull()
+                                    if (port != null &&
+                                        SaeCoreClient.isEndpointReachable(ip, port).isReachable
+                                    ) {
+                                        ContextCompat.startForegroundService(
+                                            this@MainActivity,
+                                            Intent(this@MainActivity, FloatingWaifuService::class.java)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        else -> Unit
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -161,6 +213,8 @@ class MainActivity : ComponentActivity() {
                 ) {
                     MainAppScaffold(
                         repository = settingsRepository,
+                        speechController = speechController,
+                        saeCoreClient = saeCoreClient,
                         onAttachWebView = { sharedWebView = it },
                         currentWebView = sharedWebView
                     )
@@ -168,21 +222,55 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::speechController.isInitialized) {
+            speechController.releaseEngine()
+        }
+        if (::saeCoreClient.isInitialized) {
+            saeCoreClient.release()
+        }
+    }
 }
 
 @Composable
 fun MainAppScaffold(
     repository: SettingsRepository,
+    speechController: SpeechController,
+    saeCoreClient: SaeCoreClient,
     onAttachWebView: (WebView) -> Unit,
     currentWebView: WebView?
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val navController = rememberNavController()
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
+
     val ip by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
     val port by repository.serverPortFlow.collectAsState(initial = "8000")
+    val saeCoreHost by repository.saeCoreHostFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_HOST)
+    val saeCorePortStr by repository.saeCorePortFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_PORT.toString())
+    val saeCoreUseTls by repository.saeCoreUseTlsFlow.collectAsState(initial = false)
+
+    val saeCoreConfig = remember(saeCoreHost, saeCorePortStr, saeCoreUseTls) {
+        SaeCoreConfig(
+            host = saeCoreHost,
+            port = saeCorePortStr.toIntOrNull() ?: SaeCoreConfig.DEFAULT_PORT,
+            useTls = saeCoreUseTls
+        )
+    }
+
+    LaunchedEffect(saeCoreConfig) {
+        saeCoreClient.connect(saeCoreConfig)
+    }
+
+    val saeCoreState by saeCoreClient.connectionState.collectAsState()
+    val assistantTurn by saeCoreClient.assistantTurn.collectAsState()
+    val pendingTranscript by saeCoreClient.pendingTranscript.collectAsState()
     val isOverlayRunning by FloatingWaifuService.isRunning.collectAsState()
+
     val currentTargetUrl = "http://$ip:$port"
     var reloadTrigger by remember { mutableLongStateOf(0L) }
     var isBottomBarHidden by remember { mutableStateOf(false) }
@@ -215,10 +303,23 @@ fun MainAppScaffold(
                 )
             )
         } else {
-            ContextCompat.startForegroundService(
-                context,
-                Intent(context, FloatingWaifuService::class.java)
-            )
+            scope.launch {
+                val portNum = port.toIntOrNull()
+                val reachable = portNum != null &&
+                    SaeCoreClient.isEndpointReachable(ip, portNum).isReachable
+                if (!reachable) {
+                    Toast.makeText(
+                        context,
+                        "Cannot start floating window: $ip:$port is closed or Sae is not running.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    ContextCompat.startForegroundService(
+                        context,
+                        Intent(context, FloatingWaifuService::class.java)
+                    )
+                }
+            }
         }
     }
 
@@ -278,6 +379,7 @@ fun MainAppScaffold(
                 composable(NavigationItem.Connection.route) {
                     ConnectionSettingsScreen(
                         repository = repository,
+                        saeCoreClient = saeCoreClient,
                         currentWebView = currentWebView,
                         onReloadRequested = { reloadTrigger = System.currentTimeMillis() }
                     )
@@ -286,7 +388,10 @@ fun MainAppScaffold(
                     WebConsoleLogScreen()
                 }
                 composable(NavigationItem.Advanced.route) {
-                    AdvancedSettingsScreen(repository = repository)
+                    AdvancedSettingsScreen(
+                        repository = repository,
+                        speechController = speechController
+                    )
                 }
             }
 
@@ -321,6 +426,23 @@ fun MainAppScaffold(
                     }
                 }
             }
+        }
+
+        if (isOnWaifuScreen && !isBottomBarHidden) {
+            HoldToTalkPanel(
+                speechController = speechController,
+                saeCoreState = saeCoreState,
+                assistantTurn = assistantTurn,
+                pendingTranscript = pendingTranscript,
+                saeCoreConfig = saeCoreConfig,
+                onSendFinalTranscript = { turnId, text, config ->
+                    saeCoreClient.sendFinalizedTranscript(turnId, text, config)
+                },
+                onRetryPending = { saeCoreClient.retryPendingTranscript() },
+                onDiscardPending = { saeCoreClient.discardPendingTranscript() },
+                onCancelAssistantTurn = { saeCoreClient.cancelActiveTurn() },
+                onOpenSpeechSettings = { navigateToTab(NavigationItem.Advanced.route) }
+            )
         }
 
         if (!isBottomBarHidden) {

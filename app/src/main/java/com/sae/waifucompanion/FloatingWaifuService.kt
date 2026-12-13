@@ -27,6 +27,7 @@ import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
+import com.sae.network.SaeCoreClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -73,8 +74,19 @@ class FloatingWaifuService : Service() {
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         repository = SettingsRepository(applicationContext)
         startForeground(NOTIFICATION_ID, buildNotification(isLocked = false))
-        createFloatingView()
-        observeOverlaySettings()
+
+        // Do not start or keep the floating window unless the configured Sae server port is open.
+        serviceScope.launch {
+            val ip = repository.serverIpFlow.first()
+            val portStr = repository.serverPortFlow.first()
+            val port = portStr.toIntOrNull()
+            if (port == null || !SaeCoreClient.isEndpointReachable(ip, port).isReachable) {
+                stopSelf()
+                return@launch
+            }
+            createFloatingView("http://$ip:$port")
+            observeOverlaySettings()
+        }
     }
 
     private fun buildNotification(isLocked: Boolean): Notification {
@@ -189,7 +201,7 @@ class FloatingWaifuService : Service() {
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    private fun createFloatingView() {
+    private fun createFloatingView(targetUrl: String) {
         val layoutFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -227,12 +239,7 @@ class FloatingWaifuService : Service() {
             webViewClient = WebViewClient()
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest?) {
-                    request?.resources?.forEach { resource ->
-                        if (resource == PermissionRequest.RESOURCE_AUDIO_CAPTURE) {
-                            request.grant(arrayOf(resource))
-                            return
-                        }
-                    }
+                    // Microphone capture is owned exclusively by the native speech subsystem.
                     request?.deny()
                 }
             }
@@ -417,11 +424,7 @@ class FloatingWaifuService : Service() {
             }
         }
 
-        serviceScope.launch {
-            val ip = repository.serverIpFlow.first()
-            val port = repository.serverPortFlow.first()
-            web.loadUrl("http://$ip:$port")
-        }
+        web.loadUrl(targetUrl)
         windowManager.addView(root, windowParams)
     }
 

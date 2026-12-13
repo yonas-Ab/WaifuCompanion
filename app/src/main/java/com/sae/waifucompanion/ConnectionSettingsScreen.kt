@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -43,7 +44,7 @@ import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -61,13 +62,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
+import com.sae.network.SaeCoreClient
+import com.sae.network.SaeCoreConfig
+import com.sae.network.SaeCoreConnectionState
+import com.sae.network.SaeCoreHealthResult
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.net.URL
 
 sealed class ConnectionStatus {
     data object Idle : ConnectionStatus()
@@ -80,6 +79,7 @@ sealed class ConnectionStatus {
 @Composable
 fun ConnectionSettingsScreen(
     repository: SettingsRepository,
+    saeCoreClient: SaeCoreClient,
     currentWebView: WebView?,
     onReloadRequested: () -> Unit
 ) {
@@ -88,26 +88,61 @@ fun ConnectionSettingsScreen(
 
     val currentIp by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
     val currentPort by repository.serverPortFlow.collectAsState(initial = "8000")
+    val currentCoreHost by repository.saeCoreHostFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_HOST)
+    val currentCorePort by repository.saeCorePortFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_PORT.toString())
+    val currentCoreTls by repository.saeCoreUseTlsFlow.collectAsState(initial = false)
     val customPresets by repository.customPresetsFlow.collectAsState(initial = emptyList())
+    val saeCoreState by saeCoreClient.connectionState.collectAsState()
 
     var ipInput by remember { mutableStateOf(currentIp) }
     var portInput by remember { mutableStateOf(currentPort) }
+    var coreHostInput by remember { mutableStateOf(currentCoreHost) }
+    var corePortInput by remember { mutableStateOf(currentCorePort) }
+    var coreTlsInput by remember { mutableStateOf(currentCoreTls) }
     var status by remember { mutableStateOf<ConnectionStatus>(ConnectionStatus.Idle) }
+    var coreHealth by remember { mutableStateOf<SaeCoreHealthResult?>(null) }
+    var checkingCore by remember { mutableStateOf(false) }
     var showAddPresetDialog by remember { mutableStateOf(false) }
     var newPresetName by remember { mutableStateOf("") }
 
     fun runConnectionCheck(ip: String, port: String) {
         scope.launch {
             status = ConnectionStatus.Checking
-            status = testServerReachability(ip.trim(), port.trim())
+            val portNum = port.trim().toIntOrNull()
+            if (portNum == null) {
+                status = ConnectionStatus.Offline("Invalid port")
+                return@launch
+            }
+            val result = SaeCoreClient.isEndpointReachable(ip.trim(), portNum)
+            status = if (result.isReachable) {
+                ConnectionStatus.Online(result.statusDetail, result.latencyMs)
+            } else {
+                ConnectionStatus.Offline(result.statusDetail)
+            }
+        }
+    }
+
+    fun runCoreHealthCheck(host: String, port: String, useTls: Boolean) {
+        scope.launch {
+            checkingCore = true
+            val portNum = port.trim().toIntOrNull() ?: SaeCoreConfig.DEFAULT_PORT
+            coreHealth = saeCoreClient.checkHealth(
+                SaeCoreConfig(host = host.trim(), port = portNum, useTls = useTls)
+            )
+            checkingCore = false
         }
     }
 
     LaunchedEffect(currentIp, currentPort) {
         ipInput = currentIp
         portInput = currentPort
-        status = ConnectionStatus.Checking
-        status = testServerReachability(currentIp, currentPort)
+        runConnectionCheck(currentIp, currentPort)
+    }
+
+    LaunchedEffect(currentCoreHost, currentCorePort, currentCoreTls) {
+        coreHostInput = currentCoreHost
+        corePortInput = currentCorePort
+        coreTlsInput = currentCoreTls
     }
 
     Column(
@@ -129,7 +164,7 @@ fun ConnectionSettingsScreen(
                 fontWeight = FontWeight.Bold
             )
 
-            // Live Reachability Card
+            // Live Frontend Reachability Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
@@ -155,7 +190,7 @@ fun ConnectionSettingsScreen(
                                     strokeWidth = 2.5.dp
                                 )
                                 Column {
-                                    Text("Checking Server...", fontWeight = FontWeight.SemiBold)
+                                    Text("Checking Frontend...", fontWeight = FontWeight.SemiBold)
                                     Text(
                                         "http://${ipInput.trim()}:${portInput.trim()}",
                                         style = MaterialTheme.typography.bodySmall,
@@ -172,7 +207,7 @@ fun ConnectionSettingsScreen(
                                 )
                                 Column {
                                     Text(
-                                        "Server Online (${current.latencyMs}ms)",
+                                        "Frontend Online (${current.latencyMs}ms)",
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -192,7 +227,7 @@ fun ConnectionSettingsScreen(
                                 )
                                 Column {
                                     Text(
-                                        "Server Unreachable",
+                                        "Frontend Unreachable",
                                         fontWeight = FontWeight.SemiBold,
                                         color = MaterialTheme.colorScheme.error
                                     )
@@ -222,18 +257,24 @@ fun ConnectionSettingsScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
-                            contentDescription = "Test server connection"
+                            contentDescription = "Test frontend connection"
                         )
                     }
                 }
             }
 
-            // IP & Port Card
+            // Frontend WebView IP & Port Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Companion Web Frontend",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
                     OutlinedTextField(
                         value = ipInput,
                         onValueChange = { ipInput = it },
@@ -247,7 +288,7 @@ fun ConnectionSettingsScreen(
                     OutlinedTextField(
                         value = portInput,
                         onValueChange = { portInput = it },
-                        label = { Text("Port") },
+                        label = { Text("Frontend Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         modifier = Modifier
@@ -301,6 +342,151 @@ fun ConnectionSettingsScreen(
                 }
             }
 
+            // SaeCore Backend (Port 9696 HTTP + WebSocket) Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Hub,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = "SaeCore Backend",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        val stateLabel = when (val st = saeCoreState) {
+                            is SaeCoreConnectionState.Connected -> "Connected"
+                            is SaeCoreConnectionState.Connecting -> "Connecting..."
+                            is SaeCoreConnectionState.Reconnecting -> "Retry #${st.attempt}"
+                            is SaeCoreConnectionState.Error -> "Error"
+                            SaeCoreConnectionState.Disconnected -> "Disconnected"
+                        }
+                        Text(
+                            text = stateLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Text(
+                        text = "WebSocket endpoint: ${if (coreTlsInput) "wss" else "ws"}://${coreHostInput.trim()}:${corePortInput.trim()}/ws/session",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    coreHealth?.let { health ->
+                        Text(
+                            text = if (health.isReachable) {
+                                "Health check: ${health.statusDetail} (${health.latencyMs}ms)"
+                            } else {
+                                "Health check failed: ${health.statusDetail}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (health.isReachable) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = coreHostInput,
+                        onValueChange = { coreHostInput = it },
+                        label = { Text("SaeCore Host (e.g. 127.0.0.1 or LAN IP)") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("saecore_host_input")
+                    )
+
+                    OutlinedTextField(
+                        value = corePortInput,
+                        onValueChange = { corePortInput = it },
+                        label = { Text("SaeCore Port (default 9696)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("saecore_port_input")
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Use Secure WebSocket (WSS/HTTPS)")
+                        Switch(
+                            checked = coreTlsInput,
+                            onCheckedChange = { coreTlsInput = it }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            enabled = !checkingCore,
+                            onClick = { runCoreHealthCheck(coreHostInput, corePortInput, coreTlsInput) },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("test_saecore_health_button")
+                        ) {
+                            Text(if (checkingCore) "Checking..." else "Test Health")
+                        }
+
+                        Button(
+                            onClick = {
+                                val parsedPort = corePortInput.trim().toIntOrNull() ?: SaeCoreConfig.DEFAULT_PORT
+                                scope.launch {
+                                    repository.saveSaeCoreSettings(coreHostInput, parsedPort.toString(), coreTlsInput)
+                                    saeCoreClient.connect(
+                                        SaeCoreConfig(
+                                            host = coreHostInput.trim(),
+                                            port = parsedPort,
+                                            useTls = coreTlsInput
+                                        )
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("connect_saecore_button")
+                        ) {
+                            Text("Save & Connect")
+                        }
+                    }
+
+                    if (saeCoreState !is SaeCoreConnectionState.Disconnected) {
+                        OutlinedButton(
+                            onClick = { saeCoreClient.disconnect() },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("disconnect_saecore_button")
+                        ) {
+                            Text("Disconnect SaeCore")
+                        }
+                    }
+                }
+            }
+
             // Quick Presets Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -317,7 +503,7 @@ fun ConnectionSettingsScreen(
                             tint = MaterialTheme.colorScheme.primary
                         )
                         Text(
-                            text = "Quick Server Presets",
+                            text = "Quick Frontend Presets",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -469,35 +655,3 @@ fun ConnectionSettingsScreen(
         )
     }
 }
-
-private suspend fun testServerReachability(ip: String, portStr: String): ConnectionStatus =
-    withContext(Dispatchers.IO) {
-        val port = portStr.toIntOrNull()
-        if (ip.isBlank() || port == null || port !in 1..65535) {
-            return@withContext ConnectionStatus.Offline("Invalid host or port")
-        }
-        val start = System.currentTimeMillis()
-        try {
-            val url = URL("http://$ip:$port/")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                connectTimeout = 2000
-                readTimeout = 2000
-                requestMethod = "HEAD"
-                instanceFollowRedirects = true
-            }
-            val code = conn.responseCode
-            conn.disconnect()
-            val latency = System.currentTimeMillis() - start
-            ConnectionStatus.Online("HTTP $code at $ip:$port", latency)
-        } catch (httpEx: Exception) {
-            try {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress(ip, port), 1800)
-                }
-                val latency = System.currentTimeMillis() - start
-                ConnectionStatus.Online("Socket reachable at $ip:$port", latency)
-            } catch (sockEx: Exception) {
-                ConnectionStatus.Offline(sockEx.localizedMessage ?: "Connection refused")
-            }
-        }
-    }

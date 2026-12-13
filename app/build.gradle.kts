@@ -54,6 +54,9 @@ android {
 }
 
 dependencies {
+    implementation(project(":speech"))
+    implementation(project(":network"))
+
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
