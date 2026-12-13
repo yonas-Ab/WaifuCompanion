@@ -36,16 +36,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Face
-import androidx.compose.material.icons.filled.Fullscreen
-import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.StopCircle
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -96,8 +90,8 @@ import kotlinx.coroutines.launch
 
 sealed class NavigationItem(val route: String, val title: String, val icon: ImageVector) {
     object Waifu : NavigationItem("waifu", "Companion", Icons.Default.Face)
-    object Connection : NavigationItem("connection", "Connection", Icons.Default.Wifi)
-    object Console : NavigationItem("console", "Logs", Icons.Default.BugReport)
+    object Connection : NavigationItem("connection", "Connection", AppIcons.Wifi)
+    object Console : NavigationItem("console", "Logs", AppIcons.BugReport)
     object Advanced : NavigationItem("advanced", "Settings", Icons.Default.Settings)
 }
 
@@ -412,7 +406,7 @@ fun MainAppScaffold(
                         modifier = Modifier.padding(horizontal = 12.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.FullscreenExit,
+                            imageVector = AppIcons.FullscreenExit,
                             contentDescription = "Show bottom navigation menu",
                             modifier = Modifier.size(18.dp),
                             tint = MaterialTheme.colorScheme.onSurface
@@ -593,9 +587,9 @@ private fun CompactBottomNavigationBar(
                                 leadingIcon = {
                                     Icon(
                                         imageVector = if (isOverlayRunning) {
-                                            Icons.Default.StopCircle
+                                            AppIcons.StopCircle
                                         } else {
-                                            Icons.Default.PictureInPictureAlt
+                                            AppIcons.PictureInPictureAlt
                                         },
                                         contentDescription = null
                                     )
@@ -609,7 +603,7 @@ private fun CompactBottomNavigationBar(
                             DropdownMenuItem(
                                 text = { Text("Hide Bottom Menu") },
                                 leadingIcon = {
-                                    Icon(Icons.Default.Fullscreen, contentDescription = null)
+                                    Icon(AppIcons.Fullscreen, contentDescription = null)
                                 },
                                 onClick = {
                                     quickActionsExpanded = false
@@ -627,7 +621,7 @@ private fun CompactBottomNavigationBar(
                             .testTag("hide_bottom_menu_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Fullscreen,
+                            imageVector = AppIcons.Fullscreen,
                             contentDescription = "Hide bottom menu for fullscreen WebView",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )

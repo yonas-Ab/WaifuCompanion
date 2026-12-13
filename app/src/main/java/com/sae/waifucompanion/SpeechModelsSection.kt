@@ -15,12 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
-import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -226,7 +221,7 @@ fun SpeechModelsSection(
                         .height(48.dp)
                         .testTag("import_model_folder_button")
                 ) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(AppIcons.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Import Folder")
                 }
@@ -239,7 +234,7 @@ fun SpeechModelsSection(
                         .height(48.dp)
                         .testTag("import_model_zip_button")
                 ) {
-                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(AppIcons.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Import ZIP")
                 }
@@ -257,7 +252,7 @@ fun SpeechModelsSection(
                         .height(48.dp)
                         .testTag("download_model_button")
                 ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(AppIcons.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Download Model")
                 }
@@ -271,7 +266,7 @@ fun SpeechModelsSection(
                         .height(48.dp)
                         .testTag("release_stt_memory_button")
                 ) {
-                    Icon(Icons.Default.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(AppIcons.Memory, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Free RAM")
                 }
@@ -319,7 +314,7 @@ fun SpeechModelsSection(
                                     imageVector = if (isActive) {
                                         Icons.Default.CheckCircle
                                     } else {
-                                        Icons.Default.RadioButtonUnchecked
+                                        AppIcons.RadioButtonUnchecked
                                     },
                                     contentDescription = if (isActive) "Active model" else "Inactive model",
                                     tint = if (isActive) {

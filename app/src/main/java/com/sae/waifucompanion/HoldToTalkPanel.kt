@@ -23,11 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.GraphicEq
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -195,7 +191,7 @@ fun HoldToTalkPanel(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.ErrorOutline,
+                                            imageVector = AppIcons.ErrorOutline,
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.error,
                                             modifier = Modifier.size(16.dp)
@@ -416,7 +412,7 @@ fun HoldToTalkPanel(
                             }
                             isRecording -> {
                                 Icon(
-                                    imageVector = Icons.Default.GraphicEq,
+                                    imageVector = AppIcons.GraphicEq,
                                     contentDescription = "Recording active",
                                     tint = buttonContentColor,
                                     modifier = Modifier.size(20.dp)
@@ -424,7 +420,7 @@ fun HoldToTalkPanel(
                             }
                             else -> {
                                 Icon(
-                                    imageVector = Icons.Default.Mic,
+                                    imageVector = AppIcons.Mic,
                                     contentDescription = "Hold to talk",
                                     tint = buttonContentColor,
                                     modifier = Modifier.size(20.dp)
@@ -463,7 +459,7 @@ fun HoldToTalkPanel(
                             .testTag("open_speech_models_shortcut")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Tune,
+                            imageVector = AppIcons.Tune,
                             contentDescription = "Configure speech engine and models",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )

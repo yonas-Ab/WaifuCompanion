@@ -30,9 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SettingsEthernet
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -262,7 +260,7 @@ fun WaifuDisplayScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.CloudOff,
+                            imageVector = AppIcons.CloudOff,
                             contentDescription = "Server offline",
                             tint = MaterialTheme.colorScheme.error,
                             modifier = Modifier.size(48.dp)
@@ -298,7 +296,7 @@ fun WaifuDisplayScreen(
                                     .testTag("open_connection_settings_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Default.SettingsEthernet,
+                                    imageVector = AppIcons.SettingsEthernet,
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )

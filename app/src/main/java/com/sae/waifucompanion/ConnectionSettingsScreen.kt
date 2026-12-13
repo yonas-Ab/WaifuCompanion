@@ -26,10 +26,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -220,7 +216,7 @@ fun ConnectionSettingsScreen(
                             }
                             is ConnectionStatus.Offline -> {
                                 Icon(
-                                    imageVector = Icons.Default.ErrorOutline,
+                                    imageVector = AppIcons.ErrorOutline,
                                     contentDescription = "Server offline",
                                     tint = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(26.dp)
@@ -240,7 +236,7 @@ fun ConnectionSettingsScreen(
                             }
                             ConnectionStatus.Idle -> {
                                 Icon(
-                                    imageVector = Icons.Default.NetworkCheck,
+                                    imageVector = AppIcons.NetworkCheck,
                                     contentDescription = "Connection check ready",
                                     modifier = Modifier.size(26.dp)
                                 )
@@ -358,7 +354,7 @@ fun ConnectionSettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Hub,
+                                imageVector = AppIcons.Hub,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -498,7 +494,7 @@ fun ConnectionSettingsScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Dns,
+                            imageVector = AppIcons.Dns,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary
                         )

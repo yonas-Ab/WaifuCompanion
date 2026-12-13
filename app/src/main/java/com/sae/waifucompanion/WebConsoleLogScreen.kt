@@ -18,10 +18,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.DeleteSweep
-import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -101,7 +97,7 @@ fun WebConsoleLogScreen() {
                         .testTag("copy_logs_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ContentCopy,
+                        imageVector = AppIcons.ContentCopy,
                         contentDescription = "Copy logs",
                         modifier = Modifier.size(18.dp)
                     )
@@ -117,7 +113,7 @@ fun WebConsoleLogScreen() {
                         .testTag("clear_logs_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.DeleteSweep,
+                        imageVector = AppIcons.DeleteSweep,
                         contentDescription = "Clear logs",
                         modifier = Modifier.size(18.dp)
                     )
@@ -180,7 +176,7 @@ fun WebConsoleLogScreen() {
                     modifier = Modifier.padding(24.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Terminal,
+                        imageVector = AppIcons.Terminal,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(40.dp)
@@ -246,7 +242,7 @@ fun WebConsoleLogScreen() {
                                         modifier = Modifier.size(32.dp)
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.ContentCopy,
+                                            imageVector = AppIcons.ContentCopy,
                                             contentDescription = "Copy single log",
                                             tint = Color(0xFF9EA4B0),
                                             modifier = Modifier.size(14.dp)

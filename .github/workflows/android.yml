@@ -28,6 +28,12 @@ jobs:
     - name: Grant execute permission for gradlew
       run: chmod +x gradlew
 
+    - name: Cache CI debug keystore
+      uses: actions/cache@v4
+      with:
+        path: debug.keystore
+        key: ${{ runner.os }}-debug-keystore-v1
+
     - name: Ensure debug keystore exists
       run: |
         if [ ! -f debug.keystore ]; then
