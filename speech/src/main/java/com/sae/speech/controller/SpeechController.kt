@@ -1,8 +1,11 @@
 package com.sae.speech.controller
 
 import android.content.Context
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import com.sae.speech.api.SpeechConfig
 import com.sae.speech.api.SpeechEngine
+import com.sae.speech.api.SpeechEngineFactory
 import com.sae.speech.api.SpeechEngineState
 import com.sae.speech.api.SpeechError
 import com.sae.speech.api.SpeechListener
@@ -11,7 +14,9 @@ import com.sae.speech.engines.SpeechEngineRegistry
 import com.sae.speech.models.ModelManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +26,7 @@ import java.util.UUID
 sealed class SpeechSessionState {
     data object Idle : SpeechSessionState()
     data object Initializing : SpeechSessionState()
+    data class PausedForAudio(val turnId: String) : SpeechSessionState()
     data class Recording(val turnId: String, val partialText: String) : SpeechSessionState()
     data class Finalizing(val turnId: String, val partialText: String) : SpeechSessionState()
     data class Error(val message: String, val recoverable: Boolean = true) : SpeechSessionState()
@@ -28,11 +34,9 @@ sealed class SpeechSessionState {
 
 /**
  * Owns the native speech recording and inference lifecycle.
- * - Guarantees only one SpeechEngine instance is active at any time (memory optimization).
- * - Initializes the STT engine lazily when needed.
- * - Keeps partial transcripts strictly local to Android.
- * - Prevents duplicate submissions via per-turn IDs and single-shot finalization.
- * - Supports cancellation without emitting a finalized transcript.
+ * - Streams partial results strictly for local/WebView preview (`onPartialPreview`).
+ * - Emits finalized utterance chunks immediately from `onFinalResult` (`onChunkFinalized`).
+ * - Supports fast chunked continuation while held and echo-aware pausing during speaker audio.
  */
 class SpeechController(
     private val context: Context,
@@ -48,22 +52,26 @@ class SpeechController(
     private val _selectedEngineId = MutableStateFlow(registry.defaultFactory().engineId)
     val selectedEngineId: StateFlow<String> = _selectedEngineId.asStateFlow()
 
+    @Volatile
+    var pauseDuringAudioPlayback: Boolean = true
+
     private var activeEngine: SpeechEngine? = null
     private var activeEngineId: String? = null
+    private var activeFactory: SpeechEngineFactory? = null
     private var initializedModelPath: String? = null
-    private var currentTurnId: String? = null
-    private var pendingFinalizeCallback: ((turnId: String, finalText: String) -> Unit)? = null
-    private var earlyFinalResult: Pair<String, String>? = null
-    private var cancelledTurnId: String? = null
-    private val emittedTurnIds = HashSet<String>()
+
+    private var currentHoldId: String? = null
+    private var isHolding: Boolean = false
+    private var emittedChunkCount: Int = 0
+    private var cancelledHoldId: String? = null
+    private var waitForAudioJob: Job? = null
+
+    private var partialPreviewCallback: ((String) -> Unit)? = null
+    private var chunkFinalizedCallback: ((turnId: String, finalText: String) -> Unit)? = null
 
     fun selectEngine(engineId: String) {
         if (_selectedEngineId.value == engineId) return
-        if (_sessionState.value is SpeechSessionState.Recording ||
-            _sessionState.value is SpeechSessionState.Finalizing
-        ) {
-            return
-        }
+        if (isSpeechActive()) return
         releaseEngine()
         _selectedEngineId.value = engineId
     }
@@ -72,11 +80,15 @@ class SpeechController(
 
     fun isSpeechActive(): Boolean {
         return _sessionState.value is SpeechSessionState.Initializing ||
+            _sessionState.value is SpeechSessionState.PausedForAudio ||
             _sessionState.value is SpeechSessionState.Recording ||
             _sessionState.value is SpeechSessionState.Finalizing
     }
 
-    fun beginHoldToTalk() {
+    fun beginHoldToTalk(
+        onPartialPreview: (String) -> Unit = {},
+        onChunkFinalized: (turnId: String, finalText: String) -> Unit = { _, _ -> }
+    ) {
         if (isSpeechActive()) return
 
         if (!audioCapture.hasRecordPermission(context)) {
@@ -88,9 +100,7 @@ class SpeechController(
 
         val factory = registry.getById(_selectedEngineId.value) ?: registry.defaultFactory()
         if (!factory.isRuntimeAvailable()) {
-            _sessionState.value = SpeechSessionState.Error(
-                factory.runtimeStatusSummary()
-            )
+            _sessionState.value = SpeechSessionState.Error(factory.runtimeStatusSummary())
             return
         }
 
@@ -103,11 +113,14 @@ class SpeechController(
             return
         }
 
-        val turnId = UUID.randomUUID().toString()
-        currentTurnId = turnId
-        cancelledTurnId = null
-        pendingFinalizeCallback = null
-        earlyFinalResult = null
+        val holdId = UUID.randomUUID().toString()
+        currentHoldId = holdId
+        cancelledHoldId = null
+        isHolding = true
+        emittedChunkCount = 0
+        partialPreviewCallback = onPartialPreview
+        chunkFinalizedCallback = onChunkFinalized
+        waitForAudioJob?.cancel()
 
         scope.launch {
             _sessionState.value = SpeechSessionState.Initializing
@@ -118,6 +131,7 @@ class SpeechController(
                 created.setListener(engineListener)
                 activeEngine = created
                 activeEngineId = factory.engineId
+                activeFactory = factory
                 initializedModelPath = null
             }
 
@@ -132,7 +146,7 @@ class SpeechController(
                     )
                 )
                 if (initResult.isFailure) {
-                    if (cancelledTurnId == turnId) {
+                    if (cancelledHoldId == holdId || !isHolding) {
                         _sessionState.value = SpeechSessionState.Idle
                     }
                     return@launch
@@ -140,87 +154,58 @@ class SpeechController(
                 initializedModelPath = targetModelPath
             }
 
-            // User may have already released or cancelled while initializing
-            if (cancelledTurnId == turnId) {
-                currentTurnId = null
+            if (cancelledHoldId == holdId || !isHolding) {
+                currentHoldId = null
                 _sessionState.value = SpeechSessionState.Idle
                 return@launch
             }
 
-            engine.startListening()
-            if (factory.capabilities.usesExternalAudioCapture) {
-                val started = audioCapture.start(
-                    context = context,
-                    scope = scope,
-                    onSamples = { samples, sampleRate ->
-                        engine.acceptAudioSamples(samples, sampleRate)
-                    },
-                    onError = { err ->
-                        audioCapture.stop()
-                        engine.cancelListening()
-                        if (currentTurnId == turnId) {
-                            currentTurnId = null
-                            _sessionState.value = SpeechSessionState.Error(err.message, err.recoverable)
-                        }
-                    }
-                )
-                if (started) {
-                    _sessionState.value = SpeechSessionState.Recording(turnId = turnId, partialText = "")
-                } else {
-                    engine.cancelListening()
-                    currentTurnId = null
-                }
-            } else {
-                _sessionState.value = SpeechSessionState.Recording(turnId = turnId, partialText = "")
-            }
+            startChunkListening(holdId, engine, factory)
         }
     }
 
-    fun finishHoldToTalk(onFinalized: (turnId: String, finalText: String) -> Unit) {
-        val turnId = currentTurnId ?: return
-        if (cancelledTurnId == turnId) return
-
-        val state = _sessionState.value
-        if (state is SpeechSessionState.Initializing) {
-            // Released before recording actually began -> cancel cleanly
-            cancelHoldToTalk()
-            return
+    fun finishHoldToTalk(
+        onFinalized: ((turnId: String, finalText: String) -> Unit)? = null
+    ) {
+        if (onFinalized != null) {
+            chunkFinalizedCallback = onFinalized
         }
-        if (state !is SpeechSessionState.Recording) {
-            return
-        }
+        val holdId = currentHoldId ?: return
+        if (cancelledHoldId == holdId) return
 
-        // If the engine already produced onResults() before finger release, emit immediately.
-        val buffered = earlyFinalResult
-        if (buffered != null && buffered.first == turnId) {
-            earlyFinalResult = null
-            currentTurnId = null
-            pendingFinalizeCallback = null
-            audioCapture.stop()
-            _sessionState.value = SpeechSessionState.Idle
-            if (emittedTurnIds.add(turnId) && buffered.second.isNotBlank()) {
-                onFinalized(turnId, buffered.second)
+        isHolding = false
+        waitForAudioJob?.cancel()
+
+        when (val state = _sessionState.value) {
+            is SpeechSessionState.Initializing,
+            is SpeechSessionState.PausedForAudio -> {
+                currentHoldId = null
+                partialPreviewCallback?.invoke("")
+                _sessionState.value = SpeechSessionState.Idle
             }
-            return
+            is SpeechSessionState.Recording -> {
+                _sessionState.value = SpeechSessionState.Finalizing(
+                    turnId = holdId,
+                    partialText = state.partialText
+                )
+                audioCapture.stop()
+                activeEngine?.stopListening()
+            }
+            else -> Unit
         }
-
-        pendingFinalizeCallback = onFinalized
-        _sessionState.value = SpeechSessionState.Finalizing(
-            turnId = turnId,
-            partialText = state.partialText
-        )
-        audioCapture.stop()
-        activeEngine?.stopListening()
     }
 
     fun cancelHoldToTalk() {
-        val turnId = currentTurnId
-        cancelledTurnId = turnId
-        currentTurnId = null
-        pendingFinalizeCallback = null
-        earlyFinalResult = null
+        val holdId = currentHoldId
+        cancelledHoldId = holdId
+        currentHoldId = null
+        isHolding = false
+        waitForAudioJob?.cancel()
         audioCapture.stop()
         activeEngine?.cancelListening()
+        partialPreviewCallback?.invoke("")
+        partialPreviewCallback = null
+        chunkFinalizedCallback = null
         _sessionState.value = SpeechSessionState.Idle
     }
 
@@ -231,12 +216,94 @@ class SpeechController(
     }
 
     fun releaseEngine() {
+        isHolding = false
+        waitForAudioJob?.cancel()
         audioCapture.stop()
         releaseEngineInternal()
-        currentTurnId = null
-        pendingFinalizeCallback = null
-        earlyFinalResult = null
+        currentHoldId = null
+        partialPreviewCallback = null
+        chunkFinalizedCallback = null
         _sessionState.value = SpeechSessionState.Idle
+    }
+
+    private fun startChunkListening(
+        holdId: String,
+        engine: SpeechEngine,
+        factory: SpeechEngineFactory
+    ) {
+        if (cancelledHoldId == holdId || !isHolding || currentHoldId != holdId) return
+
+        if (isSpeakerAudioPlaying()) {
+            _sessionState.value = SpeechSessionState.PausedForAudio(holdId)
+            waitForAudioJob?.cancel()
+            waitForAudioJob = scope.launch {
+                while (isHolding && currentHoldId == holdId && cancelledHoldId != holdId && isSpeakerAudioPlaying()) {
+                    delay(200L)
+                }
+                if (isHolding && currentHoldId == holdId && cancelledHoldId != holdId) {
+                    launchListeningNow(holdId, engine, factory)
+                }
+            }
+            return
+        }
+
+        launchListeningNow(holdId, engine, factory)
+    }
+
+    private fun launchListeningNow(
+        holdId: String,
+        engine: SpeechEngine,
+        factory: SpeechEngineFactory
+    ) {
+        if (cancelledHoldId == holdId || !isHolding || currentHoldId != holdId) return
+        engine.startListening()
+        if (factory.capabilities.usesExternalAudioCapture) {
+            val started = audioCapture.start(
+                context = context,
+                scope = scope,
+                onSamples = { samples, sampleRate ->
+                    engine.acceptAudioSamples(samples, sampleRate)
+                },
+                onError = { err ->
+                    audioCapture.stop()
+                    engine.cancelListening()
+                    if (currentHoldId == holdId) {
+                        isHolding = false
+                        currentHoldId = null
+                        _sessionState.value = SpeechSessionState.Error(err.message, err.recoverable)
+                    }
+                }
+            )
+            if (started) {
+                _sessionState.value = SpeechSessionState.Recording(turnId = holdId, partialText = "")
+            } else {
+                engine.cancelListening()
+                isHolding = false
+                currentHoldId = null
+            }
+        } else {
+            _sessionState.value = SpeechSessionState.Recording(turnId = holdId, partialText = "")
+        }
+    }
+
+    private fun isHeadsetConnected(): Boolean {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return outputs.any { device ->
+            device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                device.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                device.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                device.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        }
+    }
+
+    private fun isSpeakerAudioPlaying(): Boolean {
+        if (!pauseDuringAudioPlayback) return false
+        if (isHeadsetConnected()) return false
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return audioManager.isMusicActive
     }
 
     private fun releaseEngineInternal() {
@@ -244,79 +311,81 @@ class SpeechController(
         activeEngine?.release()
         activeEngine = null
         activeEngineId = null
+        activeFactory = null
         initializedModelPath = null
     }
 
     private val engineListener = object : SpeechListener {
-        override fun onStateChanged(state: SpeechEngineState) {
-            // Managed directly via SpeechSessionState
-        }
+        override fun onStateChanged(state: SpeechEngineState) = Unit
 
         override fun onPartialResult(text: String) {
             val current = _sessionState.value
             if (current is SpeechSessionState.Recording) {
                 _sessionState.value = current.copy(partialText = text)
+                partialPreviewCallback?.invoke(text)
             }
         }
 
         override fun onFinalResult(text: String) {
-            val turnId = currentTurnId
-            val callback = pendingFinalizeCallback
-
-            if (turnId == null || cancelledTurnId == turnId) {
-                currentTurnId = null
-                pendingFinalizeCallback = null
-                earlyFinalResult = null
+            val holdId = currentHoldId
+            if (holdId == null || cancelledHoldId == holdId) {
+                partialPreviewCallback?.invoke("")
                 _sessionState.value = SpeechSessionState.Idle
                 return
             }
 
             val cleaned = text.trim()
+            if (cleaned.isNotEmpty()) {
+                emittedChunkCount++
+                val chunkId = "$holdId-$emittedChunkCount"
+                chunkFinalizedCallback?.invoke(chunkId, cleaned)
+            }
 
-            // If finger is still held down (Recording state, no callback yet), keep locally until release
-            if (callback == null && _sessionState.value is SpeechSessionState.Recording) {
-                if (cleaned.isEmpty()) {
-                    currentTurnId = null
-                    earlyFinalResult = null
-                    _sessionState.value = SpeechSessionState.Error(
-                        "No recognizable speech detected. Hold and speak clearly."
-                    )
-                } else {
-                    earlyFinalResult = turnId to cleaned
-                    _sessionState.value = SpeechSessionState.Recording(
-                        turnId = turnId,
-                        partialText = cleaned
-                    )
-                }
+            // Clear live preview once the finalized chunk is submitted
+            partialPreviewCallback?.invoke("")
+
+            val engine = activeEngine
+            val factory = activeFactory
+            if (isHolding && engine != null && factory != null) {
+                audioCapture.stop()
+                startChunkListening(holdId, engine, factory)
                 return
             }
 
-            currentTurnId = null
-            pendingFinalizeCallback = null
-            earlyFinalResult = null
-
-            if (!emittedTurnIds.add(turnId)) {
-                _sessionState.value = SpeechSessionState.Idle
-                return
-            }
-
-            if (cleaned.isEmpty()) {
+            currentHoldId = null
+            if (cleaned.isEmpty() && emittedChunkCount == 0) {
                 _sessionState.value = SpeechSessionState.Error(
                     "No recognizable speech detected. Hold and speak clearly."
                 )
-                return
+            } else {
+                _sessionState.value = SpeechSessionState.Idle
             }
-
-            _sessionState.value = SpeechSessionState.Idle
-            callback?.invoke(turnId, cleaned)
         }
 
         override fun onError(error: SpeechError) {
             audioCapture.stop()
-            currentTurnId = null
-            pendingFinalizeCallback = null
-            earlyFinalResult = null
-            _sessionState.value = SpeechSessionState.Error(error.message, error.recoverable)
+            val holdId = currentHoldId
+            val isSilentNoMatch = error.message.contains("No speech detected", ignoreCase = true)
+
+            if (holdId != null && cancelledHoldId != holdId && isHolding && isSilentNoMatch) {
+                val engine = activeEngine
+                val factory = activeFactory
+                if (engine != null && factory != null) {
+                    partialPreviewCallback?.invoke("")
+                    startChunkListening(holdId, engine, factory)
+                    return
+                }
+            }
+
+            partialPreviewCallback?.invoke("")
+            isHolding = false
+            currentHoldId = null
+
+            if (emittedChunkCount > 0 && isSilentNoMatch) {
+                _sessionState.value = SpeechSessionState.Idle
+            } else {
+                _sessionState.value = SpeechSessionState.Error(error.message, error.recoverable)
+            }
         }
     }
 }

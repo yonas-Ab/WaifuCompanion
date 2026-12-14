@@ -8,7 +8,6 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
-import com.sae.network.SaeCoreConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -19,6 +18,7 @@ data class ServerPreset(
     val name: String,
     val ip: String,
     val port: String,
+    val path: String = "",
     val isBuiltIn: Boolean = false
 )
 
@@ -26,10 +26,9 @@ class SettingsRepository(private val context: Context) {
     companion object {
         val KEY_IP = stringPreferencesKey("server_ip")
         val KEY_PORT = stringPreferencesKey("server_port")
-        val KEY_SAECORE_HOST = stringPreferencesKey("saecore_host")
-        val KEY_SAECORE_PORT = stringPreferencesKey("saecore_port")
-        val KEY_SAECORE_TLS = booleanPreferencesKey("saecore_tls")
+        val KEY_PATH = stringPreferencesKey("server_path")
         val KEY_SPEECH_ENGINE = stringPreferencesKey("speech_engine_id")
+        val KEY_PAUSE_STT_PLAYBACK = booleanPreferencesKey("pause_stt_during_playback")
         val KEY_DARK_THEME = booleanPreferencesKey("is_dark_theme")
         val KEY_KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
         val KEY_OVERLAY_OPACITY = floatPreferencesKey("overlay_opacity")
@@ -43,6 +42,7 @@ class SettingsRepository(private val context: Context) {
                 name = "Localhost / Termux",
                 ip = "127.0.0.1",
                 port = "8000",
+                path = "",
                 isBuiltIn = true
             ),
             ServerPreset(
@@ -50,24 +50,33 @@ class SettingsRepository(private val context: Context) {
                 name = "Android Emulator",
                 ip = "10.0.2.2",
                 port = "8000",
+                path = "",
                 isBuiltIn = true
             )
         )
+
+        fun normalizeServerPath(rawPath: String): String {
+            val trimmed = rawPath.trim()
+            if (trimmed.isEmpty() || trimmed == "/") return ""
+            return if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+        }
+
+        fun buildFrontendUrl(ip: String, port: String, path: String): String {
+            val cleanIp = ip.trim().ifEmpty { "127.0.0.1" }
+            val cleanPort = port.trim().ifEmpty { "8000" }
+            val cleanPath = normalizeServerPath(path)
+            return "http://$cleanIp:$cleanPort$cleanPath"
+        }
     }
 
     val serverIpFlow: Flow<String> = context.dataStore.data.map { it[KEY_IP] ?: "127.0.0.1" }
     val serverPortFlow: Flow<String> = context.dataStore.data.map { it[KEY_PORT] ?: "8000" }
-    val saeCoreHostFlow: Flow<String> = context.dataStore.data.map {
-        it[KEY_SAECORE_HOST] ?: SaeCoreConfig.DEFAULT_HOST
-    }
-    val saeCorePortFlow: Flow<String> = context.dataStore.data.map {
-        it[KEY_SAECORE_PORT] ?: SaeCoreConfig.DEFAULT_PORT.toString()
-    }
-    val saeCoreUseTlsFlow: Flow<Boolean> = context.dataStore.data.map {
-        it[KEY_SAECORE_TLS] ?: false
-    }
+    val serverPathFlow: Flow<String> = context.dataStore.data.map { it[KEY_PATH] ?: "" }
     val selectedSpeechEngineFlow: Flow<String> = context.dataStore.data.map {
         it[KEY_SPEECH_ENGINE] ?: "android-builtin-stt"
+    }
+    val pauseSttDuringPlaybackFlow: Flow<Boolean> = context.dataStore.data.map {
+        it[KEY_PAUSE_STT_PLAYBACK] ?: true
     }
     val isDarkThemeFlow: Flow<Boolean> = context.dataStore.data.map { it[KEY_DARK_THEME] ?: true }
     val keepScreenOnFlow: Flow<Boolean> = context.dataStore.data.map { it[KEY_KEEP_SCREEN_ON] ?: false }
@@ -85,23 +94,20 @@ class SettingsRepository(private val context: Context) {
         decodePresets(prefs[KEY_CUSTOM_PRESETS].orEmpty())
     }
 
-    suspend fun saveServerSettings(ip: String, port: String) {
+    suspend fun saveServerSettings(ip: String, port: String, path: String = "") {
         context.dataStore.edit {
             it[KEY_IP] = ip.trim()
             it[KEY_PORT] = port.trim()
-        }
-    }
-
-    suspend fun saveSaeCoreSettings(host: String, port: String, useTls: Boolean) {
-        context.dataStore.edit {
-            it[KEY_SAECORE_HOST] = host.trim().ifEmpty { SaeCoreConfig.DEFAULT_HOST }
-            it[KEY_SAECORE_PORT] = port.trim().ifEmpty { SaeCoreConfig.DEFAULT_PORT.toString() }
-            it[KEY_SAECORE_TLS] = useTls
+            it[KEY_PATH] = normalizeServerPath(path)
         }
     }
 
     suspend fun setSelectedSpeechEngine(engineId: String) {
         context.dataStore.edit { it[KEY_SPEECH_ENGINE] = engineId }
+    }
+
+    suspend fun setPauseSttDuringPlayback(enabled: Boolean) {
+        context.dataStore.edit { it[KEY_PAUSE_STT_PLAYBACK] = enabled }
     }
 
     suspend fun setDarkTheme(enabled: Boolean) {
@@ -124,10 +130,11 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[KEY_AUTO_OVERLAY_MINIMIZE] = enabled }
     }
 
-    suspend fun addCustomPreset(name: String, ip: String, port: String) {
+    suspend fun addCustomPreset(name: String, ip: String, port: String, path: String = "") {
         val cleanName = name.trim().replace("|", " ").replace("\n", " ")
         val cleanIp = ip.trim().replace("|", "").replace("\n", "")
         val cleanPort = port.trim().replace("|", "").replace("\n", "")
+        val cleanPath = normalizeServerPath(path.replace("|", "").replace("\n", ""))
         if (cleanName.isEmpty() || cleanIp.isEmpty() || cleanPort.isEmpty()) return
 
         context.dataStore.edit { prefs ->
@@ -137,9 +144,10 @@ class SettingsRepository(private val context: Context) {
                 name = cleanName,
                 ip = cleanIp,
                 port = cleanPort,
+                path = cleanPath,
                 isBuiltIn = false
             )
-            current.removeAll { it.ip == cleanIp && it.port == cleanPort }
+            current.removeAll { it.ip == cleanIp && it.port == cleanPort && it.path == cleanPath }
             current.add(0, newPreset)
             prefs[KEY_CUSTOM_PRESETS] = encodePresets(current.take(10))
         }
@@ -154,19 +162,20 @@ class SettingsRepository(private val context: Context) {
     }
 
     private fun encodePresets(presets: List<ServerPreset>): String {
-        return presets.joinToString("\n") { "${it.id}|${it.name}|${it.ip}|${it.port}" }
+        return presets.joinToString("\n") { "${it.id}|${it.name}|${it.ip}|${it.port}|${it.path}" }
     }
 
     private fun decodePresets(raw: String): List<ServerPreset> {
         if (raw.isBlank()) return emptyList()
         return raw.lines().mapNotNull { line ->
             val parts = line.split("|")
-            if (parts.size == 4 && parts[2].isNotBlank() && parts[3].isNotBlank()) {
+            if (parts.size >= 4 && parts[2].isNotBlank() && parts[3].isNotBlank()) {
                 ServerPreset(
                     id = parts[0],
                     name = parts[1],
                     ip = parts[2],
                     port = parts[3],
+                    path = normalizeServerPath(parts.getOrElse(4) { "" }),
                     isBuiltIn = false
                 )
             } else {

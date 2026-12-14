@@ -46,7 +46,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.sae.network.SaeCoreClient
+import com.sae.network.EndpointChecker
 import com.sae.speech.controller.SpeechController
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -62,11 +62,13 @@ fun AdvancedSettingsScreen(
 
     val isDarkTheme by repository.isDarkThemeFlow.collectAsState(initial = true)
     val keepScreenOn by repository.keepScreenOnFlow.collectAsState(initial = false)
+    val pauseSttDuringPlayback by repository.pauseSttDuringPlaybackFlow.collectAsState(initial = true)
     val overlayOpacity by repository.overlayOpacityFlow.collectAsState(initial = 1.0f)
     val overlayPassThrough by repository.overlayPassThroughFlow.collectAsState(initial = false)
     val autoOverlayOnMinimize by repository.autoOverlayOnMinimizeFlow.collectAsState(initial = false)
     val serverIp by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
     val serverPort by repository.serverPortFlow.collectAsState(initial = "8000")
+    val serverPath by repository.serverPathFlow.collectAsState(initial = "")
     val isOverlayRunning by FloatingWaifuService.isRunning.collectAsState()
 
     var hasAudioPermission by remember {
@@ -273,6 +275,25 @@ fun AdvancedSettingsScreen(
                             modifier = Modifier.testTag("switch_keep_screen_on")
                         )
                     }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Pause STT During Audio")
+                            Text(
+                                "Mute mic recognition when Sae plays speaker audio (bypassed with headphones)",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(
+                            checked = pauseSttDuringPlayback,
+                            onCheckedChange = { scope.launch { repository.setPauseSttDuringPlayback(it) } },
+                            modifier = Modifier.testTag("switch_pause_stt_audio")
+                        )
+                    }
                 }
             }
 
@@ -390,7 +411,7 @@ fun AdvancedSettingsScreen(
                                     scope.launch {
                                         val portNum = serverPort.toIntOrNull()
                                         val reachable = portNum != null &&
-                                            SaeCoreClient.isEndpointReachable(serverIp, portNum).isReachable
+                                            EndpointChecker.isEndpointReachable(serverIp, portNum, serverPath).isReachable
                                         if (!reachable) {
                                             Toast.makeText(
                                                 context,

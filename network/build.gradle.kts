@@ -22,6 +22,6 @@ android {
 }
 
 dependencies {
-    implementation(libs.squareup.okhttp)
+    // implementation(libs.squareup.okhttp)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 }

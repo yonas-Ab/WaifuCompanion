@@ -30,7 +30,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import com.sae.network.SaeCoreClient
+import com.sae.network.EndpointChecker
 import com.sae.speech.controller.SpeechController
 import com.sae.speech.controller.SpeechSessionState
 import kotlinx.coroutines.CoroutineScope
@@ -91,12 +91,13 @@ class FloatingWaifuService : Service() {
         serviceScope.launch {
             val ip = repository.serverIpFlow.first()
             val portStr = repository.serverPortFlow.first()
+            val path = repository.serverPathFlow.first()
             val port = portStr.toIntOrNull()
-            if (port == null || !SaeCoreClient.isEndpointReachable(ip, port).isReachable) {
+            if (port == null || !EndpointChecker.isEndpointReachable(ip, port, path).isReachable) {
                 stopSelf()
                 return@launch
             }
-            createFloatingView("http://$ip:$port")
+            createFloatingView(SettingsRepository.buildFrontendUrl(ip, portStr, path))
             observeOverlaySettings()
             observeSpeechState()
         }
@@ -211,6 +212,12 @@ class FloatingWaifuService : Service() {
                 speechController.selectEngine(resolvedId)
             }
         }
+
+        serviceScope.launch {
+            repository.pauseSttDuringPlaybackFlow.collectLatest { pauseEnabled ->
+                speechController.pauseDuringAudioPlayback = pauseEnabled
+            }
+        }
     }
 
     private fun observeSpeechState() {
@@ -235,6 +242,10 @@ class FloatingWaifuService : Service() {
             state is SpeechSessionState.Initializing -> {
                 btn.text = "Preparing STT..."
                 btn.background = pttPillBackground(Color.argb(225, 58, 52, 92), Color.argb(200, 195, 185, 255))
+            }
+            state is SpeechSessionState.PausedForAudio -> {
+                btn.text = "Paused (Audio Playing)..."
+                btn.background = pttPillBackground(Color.argb(225, 82, 64, 34), Color.argb(200, 255, 210, 130))
             }
             state is SpeechSessionState.Recording -> {
                 val partial = state.partialText.trim()
@@ -449,7 +460,18 @@ class FloatingWaifuService : Service() {
                     isPttDragCancelling = false
                     pttSessionActive = true
                     view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                    speechController.beginHoldToTalk()
+                    speechController.beginHoldToTalk(
+                        onPartialPreview = { partial ->
+                            webView?.let { targetWebView ->
+                                previewSttInSaeWebView(targetWebView, partial)
+                            }
+                        },
+                        onChunkFinalized = { _, finalText ->
+                            webView?.let { targetWebView ->
+                                sendSttToSaeWebView(targetWebView, finalText)
+                            }
+                        }
+                    )
                     updateHoldToTalkButtonUi(speechController.sessionState.value)
                     true
                 }

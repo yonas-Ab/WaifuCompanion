@@ -81,10 +81,8 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.sae.network.SaeCoreClient
-import com.sae.network.SaeCoreConfig
+import com.sae.network.EndpointChecker
 import com.sae.speech.controller.SpeechController
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -98,19 +96,18 @@ sealed class NavigationItem(val route: String, val title: String, val icon: Imag
 class MainActivity : ComponentActivity() {
     private lateinit var settingsRepository: SettingsRepository
     private lateinit var speechController: SpeechController
-    private lateinit var saeCoreClient: SaeCoreClient
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         settingsRepository = SettingsRepository(applicationContext)
         speechController = SpeechController(applicationContext)
-        saeCoreClient = SaeCoreClient()
 
         setContent {
             val isDarkTheme by settingsRepository.isDarkThemeFlow.collectAsState(initial = true)
             val keepScreenOn by settingsRepository.keepScreenOnFlow.collectAsState(initial = false)
             val autoOverlayOnMinimize by settingsRepository.autoOverlayOnMinimizeFlow.collectAsState(initial = false)
+            val pauseSttDuringPlayback by settingsRepository.pauseSttDuringPlaybackFlow.collectAsState(initial = true)
             val selectedEngineId by settingsRepository.selectedSpeechEngineFlow.collectAsState(
                 initial = speechController.registry.defaultFactory().engineId
             )
@@ -127,15 +124,8 @@ class MainActivity : ComponentActivity() {
                 speechController.selectEngine(resolvedId)
             }
 
-            LaunchedEffect(Unit) {
-                saeCoreClient.completedResponses.collectLatest { turn ->
-                    forwardSaeCoreResponseToWebView(
-                        webView = sharedWebView,
-                        messageId = turn.messageId,
-                        userText = turn.userText,
-                        assistantText = turn.assistantText
-                    )
-                }
+            LaunchedEffect(pauseSttDuringPlayback) {
+                speechController.pauseDuringAudioPlayback = pauseSttDuringPlayback
             }
 
             DisposableEffect(lifecycleOwner, autoOverlayOnMinimize) {
@@ -159,8 +149,9 @@ class MainActivity : ComponentActivity() {
                                 lifecycleScope.launch {
                                     val ip = settingsRepository.serverIpFlow.first()
                                     val port = settingsRepository.serverPortFlow.first().toIntOrNull()
+                                    val path = settingsRepository.serverPathFlow.first()
                                     if (port != null &&
-                                        SaeCoreClient.isEndpointReachable(ip, port).isReachable
+                                        EndpointChecker.isEndpointReachable(ip, port, path).isReachable
                                     ) {
                                         ContextCompat.startForegroundService(
                                             this@MainActivity,
@@ -214,7 +205,6 @@ class MainActivity : ComponentActivity() {
                     MainAppScaffold(
                         repository = settingsRepository,
                         speechController = speechController,
-                        saeCoreClient = saeCoreClient,
                         onAttachWebView = { sharedWebView = it },
                         currentWebView = sharedWebView
                     )
@@ -228,9 +218,6 @@ class MainActivity : ComponentActivity() {
         if (::speechController.isInitialized) {
             speechController.releaseEngine()
         }
-        if (::saeCoreClient.isInitialized) {
-            saeCoreClient.release()
-        }
     }
 }
 
@@ -238,7 +225,6 @@ class MainActivity : ComponentActivity() {
 fun MainAppScaffold(
     repository: SettingsRepository,
     speechController: SpeechController,
-    saeCoreClient: SaeCoreClient,
     onAttachWebView: (WebView) -> Unit,
     currentWebView: WebView?
 ) {
@@ -250,28 +236,10 @@ fun MainAppScaffold(
 
     val ip by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
     val port by repository.serverPortFlow.collectAsState(initial = "8000")
-    val saeCoreHost by repository.saeCoreHostFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_HOST)
-    val saeCorePortStr by repository.saeCorePortFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_PORT.toString())
-    val saeCoreUseTls by repository.saeCoreUseTlsFlow.collectAsState(initial = false)
-
-    val saeCoreConfig = remember(saeCoreHost, saeCorePortStr, saeCoreUseTls) {
-        SaeCoreConfig(
-            host = saeCoreHost,
-            port = saeCorePortStr.toIntOrNull() ?: SaeCoreConfig.DEFAULT_PORT,
-            useTls = saeCoreUseTls
-        )
-    }
-
-    LaunchedEffect(saeCoreConfig) {
-        saeCoreClient.connect(saeCoreConfig)
-    }
-
-    val saeCoreState by saeCoreClient.connectionState.collectAsState()
-    val assistantTurn by saeCoreClient.assistantTurn.collectAsState()
-    val pendingTranscript by saeCoreClient.pendingTranscript.collectAsState()
+    val path by repository.serverPathFlow.collectAsState(initial = "")
     val isOverlayRunning by FloatingWaifuService.isRunning.collectAsState()
 
-    val currentTargetUrl = "http://$ip:$port"
+    val currentTargetUrl = SettingsRepository.buildFrontendUrl(ip, port, path)
     var reloadTrigger by remember { mutableLongStateOf(0L) }
     var isBottomBarHidden by remember { mutableStateOf(false) }
 
@@ -306,7 +274,7 @@ fun MainAppScaffold(
             scope.launch {
                 val portNum = port.toIntOrNull()
                 val reachable = portNum != null &&
-                    SaeCoreClient.isEndpointReachable(ip, portNum).isReachable
+                    EndpointChecker.isEndpointReachable(ip, portNum, path).isReachable
                 if (!reachable) {
                     Toast.makeText(
                         context,
@@ -379,7 +347,6 @@ fun MainAppScaffold(
                 composable(NavigationItem.Connection.route) {
                     ConnectionSettingsScreen(
                         repository = repository,
-                        saeCoreClient = saeCoreClient,
                         currentWebView = currentWebView,
                         onReloadRequested = { reloadTrigger = System.currentTimeMillis() }
                     )
@@ -431,11 +398,11 @@ fun MainAppScaffold(
         if (isOnWaifuScreen && !isBottomBarHidden) {
             HoldToTalkPanel(
                 speechController = speechController,
-                saeCoreState = saeCoreState,
-                assistantTurn = assistantTurn,
-                pendingTranscript = pendingTranscript,
-                saeCoreConfig = saeCoreConfig,
-                onSendFinalTranscript = { _, text, _ ->
+                isWebViewReady = currentWebView != null,
+                onPartialTranscript = { partial ->
+                    currentWebView?.let { previewSttInSaeWebView(it, partial) }
+                },
+                onSendFinalTranscript = { _, text ->
                     val webView = currentWebView
                     if (webView != null) {
                         sendSttToSaeWebView(webView, text)
@@ -447,9 +414,6 @@ fun MainAppScaffold(
                         ).show()
                     }
                 },
-                onRetryPending = { saeCoreClient.retryPendingTranscript() },
-                onDiscardPending = { saeCoreClient.discardPendingTranscript() },
-                onCancelAssistantTurn = { saeCoreClient.cancelActiveTurn() },
                 onOpenSpeechSettings = { navigateToTab(NavigationItem.Advanced.route) }
             )
         }

@@ -13,17 +13,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -50,28 +47,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import com.sae.network.AssistantTurnState
-import com.sae.network.PendingTranscript
-import com.sae.network.SaeCoreConfig
-import com.sae.network.SaeCoreConnectionState
 import com.sae.speech.controller.SpeechController
 import com.sae.speech.controller.SpeechSessionState
 
 /**
- * Reusable Hold-to-Talk bar decoupled from WebView.
- * Can be docked above the bottom navigation bar or embedded inside the floating overlay later.
+ * Reusable Hold-to-Talk bar that streams live partial previews (`window.saePreviewSTT`)
+ * and submits finalized speech chunks directly into the loaded Sae WebView.
  */
 @Composable
 fun HoldToTalkPanel(
     speechController: SpeechController,
-    saeCoreState: SaeCoreConnectionState,
-    assistantTurn: AssistantTurnState,
-    pendingTranscript: PendingTranscript?,
-    saeCoreConfig: SaeCoreConfig,
-    onSendFinalTranscript: (turnId: String, text: String, config: SaeCoreConfig) -> Unit,
-    onRetryPending: () -> Unit,
-    onDiscardPending: () -> Unit,
-    onCancelAssistantTurn: () -> Unit,
+    isWebViewReady: Boolean,
+    onPartialTranscript: (String) -> Unit,
+    onSendFinalTranscript: (turnId: String, text: String) -> Unit,
     onOpenSpeechSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -100,13 +88,14 @@ fun HoldToTalkPanel(
 
     val isRecording = speechState is SpeechSessionState.Recording
     val isInitializing = speechState is SpeechSessionState.Initializing
+    val isPausedForAudio = speechState is SpeechSessionState.PausedForAudio
     val isFinalizing = speechState is SpeechSessionState.Finalizing
 
     val buttonContainerColor by animateColorAsState(
         targetValue = when {
             dragCancelling -> MaterialTheme.colorScheme.error
             isRecording -> MaterialTheme.colorScheme.errorContainer
-            isInitializing || isFinalizing -> MaterialTheme.colorScheme.tertiaryContainer
+            isPausedForAudio || isInitializing || isFinalizing -> MaterialTheme.colorScheme.tertiaryContainer
             else -> MaterialTheme.colorScheme.primaryContainer
         },
         label = "micButtonColor"
@@ -116,7 +105,7 @@ fun HoldToTalkPanel(
         targetValue = when {
             dragCancelling -> MaterialTheme.colorScheme.onError
             isRecording -> MaterialTheme.colorScheme.onErrorContainer
-            isInitializing || isFinalizing -> MaterialTheme.colorScheme.onTertiaryContainer
+            isPausedForAudio || isInitializing || isFinalizing -> MaterialTheme.colorScheme.onTertiaryContainer
             else -> MaterialTheme.colorScheme.onPrimaryContainer
         },
         label = "micContentColor"
@@ -133,7 +122,6 @@ fun HoldToTalkPanel(
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Live partial transcript, streaming reply, error, or unsent transcript recovery card
             val partialText = when (val st = speechState) {
                 is SpeechSessionState.Recording -> st.partialText
                 is SpeechSessionState.Finalizing -> st.partialText
@@ -142,16 +130,14 @@ fun HoldToTalkPanel(
 
             AnimatedVisibility(
                 visible = isRecording ||
+                    isPausedForAudio ||
                     isFinalizing ||
-                    assistantTurn.isStreaming ||
-                    assistantTurn.assistantText.isNotBlank() ||
                     speechState is SpeechSessionState.Error ||
-                    pendingTranscript != null ||
                     permissionDeniedNotice
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (speechState is SpeechSessionState.Error || pendingTranscript != null || permissionDeniedNotice) {
+                    color = if (speechState is SpeechSessionState.Error || permissionDeniedNotice) {
                         MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
                     } else {
                         MaterialTheme.colorScheme.surfaceContainerHigh
@@ -227,41 +213,19 @@ fun HoldToTalkPanel(
                                     }
                                 }
                             }
-                            pendingTranscript != null -> {
+                            isPausedForAudio -> {
                                 Text(
-                                    text = "Transcript saved locally (SaeCore offline): \"${pendingTranscript.text}\"",
+                                    text = "Mic paused while Sae is speaking to prevent echo...",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    TextButton(
-                                        onClick = onRetryPending,
-                                        modifier = Modifier.testTag("retry_send_transcript_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Refresh,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text("Retry Send")
-                                    }
-                                    TextButton(onClick = onDiscardPending) {
-                                        Text("Discard")
-                                    }
-                                }
                             }
                             isRecording -> {
                                 Text(
                                     text = if (dragCancelling) {
                                         "Release to cancel recording"
                                     } else if (partialText.isBlank()) {
-                                        "Listening (local STT)... Slide left to cancel"
+                                        "Listening... Pause briefly to send a chunk, or slide left to cancel"
                                     } else {
                                         partialText
                                     },
@@ -271,80 +235,40 @@ fun HoldToTalkPanel(
                             }
                             isFinalizing -> {
                                 Text(
-                                    text = if (partialText.isBlank()) "Finalizing speech..." else partialText,
+                                    text = if (partialText.isBlank()) "Sending speech..." else partialText,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                            }
-                            assistantTurn.isStreaming || assistantTurn.assistantText.isNotBlank() -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        if (assistantTurn.userText.isNotBlank()) {
-                                            Text(
-                                                text = "You: ${assistantTurn.userText}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        Text(
-                                            text = assistantTurn.assistantText.ifBlank { "SaeCore is thinking..." },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 3,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    if (assistantTurn.isStreaming) {
-                                        IconButton(
-                                            onClick = onCancelAssistantTurn,
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = "Cancel SaeCore response",
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
                 }
             }
 
-            // Main Hold-to-Talk control row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                val saeCoreBadgeColor = when (saeCoreState) {
-                    is SaeCoreConnectionState.Connected -> MaterialTheme.colorScheme.primary
-                    is SaeCoreConnectionState.Connecting,
-                    is SaeCoreConnectionState.Reconnecting -> MaterialTheme.colorScheme.tertiary
-                    else -> MaterialTheme.colorScheme.outline
-                }
-
                 Box(
                     modifier = Modifier
                         .size(10.dp)
                         .clip(CircleShape)
-                        .background(saeCoreBadgeColor)
+                        .background(
+                            if (isWebViewReady) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outline
+                            }
+                        )
                 )
 
                 val buttonLabel = when {
                     dragCancelling -> "Release to Cancel"
                     isInitializing -> "Preparing STT..."
+                    isPausedForAudio -> "Paused (Audio Playing)..."
                     isRecording -> "Listening... Release to Send"
-                    isFinalizing -> "Processing..."
-                    assistantTurn.isStreaming -> "SaeCore Responding..."
+                    isFinalizing -> "Sending..."
                     activeFactory.capabilities.requiresLocalModel && modelState.activeModelId == null ->
                         "Hold to Talk (No Model)"
                     else -> "Hold to Talk"
@@ -370,7 +294,10 @@ fun HoldToTalkPanel(
 
                                 dragCancelling = false
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                speechController.beginHoldToTalk()
+                                speechController.beginHoldToTalk(
+                                    onPartialPreview = onPartialTranscript,
+                                    onChunkFinalized = onSendFinalTranscript
+                                )
 
                                 var cancelledByGesture = false
                                 while (true) {
@@ -393,9 +320,7 @@ fun HoldToTalkPanel(
                                 if (cancelledByGesture) {
                                     speechController.cancelHoldToTalk()
                                 } else {
-                                    speechController.finishHoldToTalk { turnId, finalText ->
-                                        onSendFinalTranscript(turnId, finalText, saeCoreConfig)
-                                    }
+                                    speechController.finishHoldToTalk(onFinalized = onSendFinalTranscript)
                                 }
                             }
                         }
@@ -443,7 +368,7 @@ fun HoldToTalkPanel(
                     }
                 }
 
-                if (isRecording || isInitializing) {
+                if (isRecording || isInitializing || isPausedForAudio) {
                     IconButton(
                         onClick = { speechController.cancelHoldToTalk() },
                         modifier = Modifier

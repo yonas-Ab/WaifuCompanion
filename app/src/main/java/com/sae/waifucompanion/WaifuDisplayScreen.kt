@@ -333,27 +333,17 @@ fun WaifuDisplayScreen(
     }
 }
 
-fun forwardSaeCoreResponseToWebView(
-    webView: WebView?,
-    messageId: String?,
-    userText: String,
-    assistantText: String
-) {
-    if (webView == null || assistantText.isBlank()) return
-    val payload = org.json.JSONObject().apply {
-        put("message_id", messageId ?: "")
-        put("user_text", userText)
-        put("text", assistantText)
-    }.toString()
+fun previewSttInSaeWebView(webView: WebView, partialTranscript: String) {
+    val clean = partialTranscript.trim()
+    val quoted = org.json.JSONObject.quote(clean)
     val js = """
-        (function() {
-            var detail = $payload;
-            if (typeof window.onSaeCoreResponse === 'function') {
-                window.onSaeCoreResponse(detail);
+        (function(text) {
+            if (window.saePreviewSTT && typeof window.saePreviewSTT === 'function') {
+                window.saePreviewSTT(text);
             }
-            window.dispatchEvent(new CustomEvent('sae:response', { detail: detail }));
-        })();
+        })($quoted);
     """.trimIndent()
+
     webView.post {
         webView.evaluateJavascript(js, null)
     }

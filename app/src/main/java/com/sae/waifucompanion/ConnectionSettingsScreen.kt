@@ -34,13 +34,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -58,10 +58,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.sae.network.SaeCoreClient
-import com.sae.network.SaeCoreConfig
-import com.sae.network.SaeCoreConnectionState
-import com.sae.network.SaeCoreHealthResult
+import com.sae.network.EndpointChecker
 import kotlinx.coroutines.launch
 
 sealed class ConnectionStatus {
@@ -75,7 +72,6 @@ sealed class ConnectionStatus {
 @Composable
 fun ConnectionSettingsScreen(
     repository: SettingsRepository,
-    saeCoreClient: SaeCoreClient,
     currentWebView: WebView?,
     onReloadRequested: () -> Unit
 ) {
@@ -84,24 +80,17 @@ fun ConnectionSettingsScreen(
 
     val currentIp by repository.serverIpFlow.collectAsState(initial = "127.0.0.1")
     val currentPort by repository.serverPortFlow.collectAsState(initial = "8000")
-    val currentCoreHost by repository.saeCoreHostFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_HOST)
-    val currentCorePort by repository.saeCorePortFlow.collectAsState(initial = SaeCoreConfig.DEFAULT_PORT.toString())
-    val currentCoreTls by repository.saeCoreUseTlsFlow.collectAsState(initial = false)
+    val currentPath by repository.serverPathFlow.collectAsState(initial = "")
     val customPresets by repository.customPresetsFlow.collectAsState(initial = emptyList())
-    val saeCoreState by saeCoreClient.connectionState.collectAsState()
 
     var ipInput by remember { mutableStateOf(currentIp) }
     var portInput by remember { mutableStateOf(currentPort) }
-    var coreHostInput by remember { mutableStateOf(currentCoreHost) }
-    var corePortInput by remember { mutableStateOf(currentCorePort) }
-    var coreTlsInput by remember { mutableStateOf(currentCoreTls) }
+    var pathInput by remember { mutableStateOf(currentPath) }
     var status by remember { mutableStateOf<ConnectionStatus>(ConnectionStatus.Idle) }
-    var coreHealth by remember { mutableStateOf<SaeCoreHealthResult?>(null) }
-    var checkingCore by remember { mutableStateOf(false) }
     var showAddPresetDialog by remember { mutableStateOf(false) }
     var newPresetName by remember { mutableStateOf("") }
 
-    fun runConnectionCheck(ip: String, port: String) {
+    fun runConnectionCheck(ip: String, port: String, path: String) {
         scope.launch {
             status = ConnectionStatus.Checking
             val portNum = port.trim().toIntOrNull()
@@ -109,7 +98,11 @@ fun ConnectionSettingsScreen(
                 status = ConnectionStatus.Offline("Invalid port")
                 return@launch
             }
-            val result = SaeCoreClient.isEndpointReachable(ip.trim(), portNum)
+            val result = EndpointChecker.isEndpointReachable(
+                host = ip.trim(),
+                port = portNum,
+                path = SettingsRepository.normalizeServerPath(path)
+            )
             status = if (result.isReachable) {
                 ConnectionStatus.Online(result.statusDetail, result.latencyMs)
             } else {
@@ -118,28 +111,14 @@ fun ConnectionSettingsScreen(
         }
     }
 
-    fun runCoreHealthCheck(host: String, port: String, useTls: Boolean) {
-        scope.launch {
-            checkingCore = true
-            val portNum = port.trim().toIntOrNull() ?: SaeCoreConfig.DEFAULT_PORT
-            coreHealth = saeCoreClient.checkHealth(
-                SaeCoreConfig(host = host.trim(), port = portNum, useTls = useTls)
-            )
-            checkingCore = false
-        }
-    }
-
-    LaunchedEffect(currentIp, currentPort) {
+    LaunchedEffect(currentIp, currentPort, currentPath) {
         ipInput = currentIp
         portInput = currentPort
-        runConnectionCheck(currentIp, currentPort)
+        pathInput = currentPath
+        runConnectionCheck(currentIp, currentPort, currentPath)
     }
 
-    LaunchedEffect(currentCoreHost, currentCorePort, currentCoreTls) {
-        coreHostInput = currentCoreHost
-        corePortInput = currentCorePort
-        coreTlsInput = currentCoreTls
-    }
+    val previewUrl = SettingsRepository.buildFrontendUrl(ipInput, portInput, pathInput)
 
     Column(
         modifier = Modifier
@@ -188,7 +167,7 @@ fun ConnectionSettingsScreen(
                                 Column {
                                     Text("Checking Frontend...", fontWeight = FontWeight.SemiBold)
                                     Text(
-                                        "http://${ipInput.trim()}:${portInput.trim()}",
+                                        previewUrl,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -246,7 +225,7 @@ fun ConnectionSettingsScreen(
                     }
 
                     IconButton(
-                        onClick = { runConnectionCheck(ipInput, portInput) },
+                        onClick = { runConnectionCheck(ipInput, portInput, pathInput) },
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("test_connection_button")
@@ -259,7 +238,7 @@ fun ConnectionSettingsScreen(
                 }
             }
 
-            // Frontend WebView IP & Port Card
+            // Frontend WebView IP, Port & Optional Path Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -292,6 +271,58 @@ fun ConnectionSettingsScreen(
                             .testTag("server_port_input")
                     )
 
+                    OutlinedTextField(
+                        value = pathInput,
+                        onValueChange = { pathInput = it },
+                        label = { Text("Optional Path (e.g. /debug.html)") },
+                        placeholder = { Text("Leave empty for default root") },
+                        singleLine = true,
+                        trailingIcon = {
+                            if (pathInput.isNotBlank()) {
+                                IconButton(onClick = { pathInput = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Clear optional path"
+                                    )
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("server_path_input")
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val normalized = SettingsRepository.normalizeServerPath(pathInput)
+                        FilterChip(
+                            selected = normalized.isEmpty(),
+                            onClick = { pathInput = "" },
+                            label = { Text("Default (/)") },
+                            modifier = Modifier.testTag("path_chip_default")
+                        )
+                        FilterChip(
+                            selected = normalized == "/debug.html",
+                            onClick = { pathInput = "/debug.html" },
+                            label = { Text("/debug.html") },
+                            modifier = Modifier.testTag("path_chip_debug")
+                        )
+                        FilterChip(
+                            selected = normalized == "/index.html",
+                            onClick = { pathInput = "/index.html" },
+                            label = { Text("/index.html") },
+                            modifier = Modifier.testTag("path_chip_index")
+                        )
+                    }
+
+                    Text(
+                        text = "Target URL: $previewUrl",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -317,12 +348,12 @@ fun ConnectionSettingsScreen(
                         Button(
                             onClick = {
                                 scope.launch {
-                                    repository.saveServerSettings(ipInput, portInput)
+                                    repository.saveServerSettings(ipInput, portInput, pathInput)
                                     onReloadRequested()
-                                    runConnectionCheck(ipInput, portInput)
+                                    runConnectionCheck(ipInput, portInput, pathInput)
                                     Toast.makeText(
                                         context,
-                                        "Saved & Reloading: http://${ipInput.trim()}:${portInput.trim()}",
+                                        "Saved & Reloading: $previewUrl",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
@@ -333,151 +364,6 @@ fun ConnectionSettingsScreen(
                                 .testTag("save_reload_button")
                         ) {
                             Text("Save & Reload")
-                        }
-                    }
-                }
-            }
-
-            // SaeCore Backend (Port 9696 HTTP + WebSocket) Card
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = AppIcons.Hub,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            Text(
-                                text = "SaeCore Backend",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        val stateLabel = when (val st = saeCoreState) {
-                            is SaeCoreConnectionState.Connected -> "Connected"
-                            is SaeCoreConnectionState.Connecting -> "Connecting..."
-                            is SaeCoreConnectionState.Reconnecting -> "Retry #${st.attempt}"
-                            is SaeCoreConnectionState.Error -> "Error"
-                            SaeCoreConnectionState.Disconnected -> "Disconnected"
-                        }
-                        Text(
-                            text = stateLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    Text(
-                        text = "WebSocket endpoint: ${if (coreTlsInput) "wss" else "ws"}://${coreHostInput.trim()}:${corePortInput.trim()}/ws/session",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-
-                    coreHealth?.let { health ->
-                        Text(
-                            text = if (health.isReachable) {
-                                "Health check: ${health.statusDetail} (${health.latencyMs}ms)"
-                            } else {
-                                "Health check failed: ${health.statusDetail}"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (health.isReachable) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.error
-                            }
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = coreHostInput,
-                        onValueChange = { coreHostInput = it },
-                        label = { Text("SaeCore Host (e.g. 127.0.0.1 or LAN IP)") },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("saecore_host_input")
-                    )
-
-                    OutlinedTextField(
-                        value = corePortInput,
-                        onValueChange = { corePortInput = it },
-                        label = { Text("SaeCore Port (default 9696)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("saecore_port_input")
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("Use Secure WebSocket (WSS/HTTPS)")
-                        Switch(
-                            checked = coreTlsInput,
-                            onCheckedChange = { coreTlsInput = it }
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            enabled = !checkingCore,
-                            onClick = { runCoreHealthCheck(coreHostInput, corePortInput, coreTlsInput) },
-                            modifier = Modifier
-                                .height(48.dp)
-                                .testTag("test_saecore_health_button")
-                        ) {
-                            Text(if (checkingCore) "Checking..." else "Test Health")
-                        }
-
-                        Button(
-                            onClick = {
-                                val parsedPort = corePortInput.trim().toIntOrNull() ?: SaeCoreConfig.DEFAULT_PORT
-                                scope.launch {
-                                    repository.saveSaeCoreSettings(coreHostInput, parsedPort.toString(), coreTlsInput)
-                                    saeCoreClient.connect(
-                                        SaeCoreConfig(
-                                            host = coreHostInput.trim(),
-                                            port = parsedPort,
-                                            useTls = coreTlsInput
-                                        )
-                                    )
-                                }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("connect_saecore_button")
-                        ) {
-                            Text("Save & Connect")
-                        }
-                    }
-
-                    if (saeCoreState !is SaeCoreConnectionState.Disconnected) {
-                        OutlinedButton(
-                            onClick = { saeCoreClient.disconnect() },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("disconnect_saecore_button")
-                        ) {
-                            Text("Disconnect SaeCore")
                         }
                     }
                 }
@@ -511,20 +397,23 @@ fun ConnectionSettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         SettingsRepository.BUILT_IN_PRESETS.forEach { preset ->
-                            val isSelected = ipInput.trim() == preset.ip && portInput.trim() == preset.port
+                            val isSelected = ipInput.trim() == preset.ip &&
+                                portInput.trim() == preset.port &&
+                                SettingsRepository.normalizeServerPath(pathInput) == preset.path
                             AssistChip(
                                 onClick = {
                                     ipInput = preset.ip
                                     portInput = preset.port
+                                    pathInput = preset.path
                                     scope.launch {
-                                        repository.saveServerSettings(preset.ip, preset.port)
+                                        repository.saveServerSettings(preset.ip, preset.port, preset.path)
                                         onReloadRequested()
-                                        runConnectionCheck(preset.ip, preset.port)
+                                        runConnectionCheck(preset.ip, preset.port, preset.path)
                                     }
                                 },
                                 label = {
                                     Text(
-                                        "${preset.name} (${preset.ip}:${preset.port})",
+                                        "${preset.name} (${preset.ip}:${preset.port}${preset.path})",
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
                                     )
                                 },
@@ -533,19 +422,22 @@ fun ConnectionSettingsScreen(
                         }
 
                         customPresets.forEach { preset ->
-                            val isSelected = ipInput.trim() == preset.ip && portInput.trim() == preset.port
+                            val isSelected = ipInput.trim() == preset.ip &&
+                                portInput.trim() == preset.port &&
+                                SettingsRepository.normalizeServerPath(pathInput) == preset.path
                             InputChip(
                                 selected = isSelected,
                                 onClick = {
                                     ipInput = preset.ip
                                     portInput = preset.port
+                                    pathInput = preset.path
                                     scope.launch {
-                                        repository.saveServerSettings(preset.ip, preset.port)
+                                        repository.saveServerSettings(preset.ip, preset.port, preset.path)
                                         onReloadRequested()
-                                        runConnectionCheck(preset.ip, preset.port)
+                                        runConnectionCheck(preset.ip, preset.port, preset.path)
                                     }
                                 },
-                                label = { Text("${preset.name} (${preset.ip}:${preset.port})") },
+                                label = { Text("${preset.name} (${preset.ip}:${preset.port}${preset.path})") },
                                 trailingIcon = {
                                     Icon(
                                         imageVector = Icons.Default.Close,
@@ -615,13 +507,13 @@ fun ConnectionSettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Save ${ipInput.trim()}:${portInput.trim()} for quick switching:",
+                        "Save $previewUrl for quick switching:",
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
                         value = newPresetName,
                         onValueChange = { newPresetName = it },
-                        label = { Text("Preset Name (e.g. Home PC)") },
+                        label = { Text("Preset Name (e.g. Debug Mode)") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -634,7 +526,7 @@ fun ConnectionSettingsScreen(
                     onClick = {
                         val label = newPresetName.trim().ifEmpty { ipInput.trim() }
                         scope.launch {
-                            repository.addCustomPreset(label, ipInput, portInput)
+                            repository.addCustomPreset(label, ipInput, portInput, pathInput)
                             showAddPresetDialog = false
                             Toast.makeText(context, "Preset saved", Toast.LENGTH_SHORT).show()
                         }
