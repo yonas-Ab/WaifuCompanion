@@ -27,7 +27,7 @@ data class SpeechConfig(
     val sampleRateHz: Int = 16000,
     val numThreads: Int = 2,
     val provider: String = "cpu",
-    val modelType: String = "zipformer",
+    val modelType: String = "",
     val enableEndpoint: Boolean = true,
     val extraOptions: Map<String, String> = emptyMap()
 )

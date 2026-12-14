@@ -177,11 +177,24 @@ class SpeechController(
         waitForAudioJob?.cancel()
 
         when (val state = _sessionState.value) {
-            is SpeechSessionState.Initializing,
-            is SpeechSessionState.PausedForAudio -> {
+            is SpeechSessionState.Initializing -> {
                 currentHoldId = null
                 partialPreviewCallback?.invoke("")
                 _sessionState.value = SpeechSessionState.Idle
+            }
+            is SpeechSessionState.PausedForAudio -> {
+                if (activeFactory?.capabilities?.usesExternalAudioCapture == true) {
+                    _sessionState.value = SpeechSessionState.Finalizing(
+                        turnId = holdId,
+                        partialText = ""
+                    )
+                    audioCapture.stop()
+                    activeEngine?.stopListening()
+                } else {
+                    currentHoldId = null
+                    partialPreviewCallback?.invoke("")
+                    _sessionState.value = SpeechSessionState.Idle
+                }
             }
             is SpeechSessionState.Recording -> {
                 _sessionState.value = SpeechSessionState.Finalizing(
@@ -262,7 +275,17 @@ class SpeechController(
                 context = context,
                 scope = scope,
                 onSamples = { samples, sampleRate ->
-                    engine.acceptAudioSamples(samples, sampleRate)
+                    if (!isHolding || currentHoldId != holdId || cancelledHoldId == holdId) return@start
+                    if (isSpeakerAudioPlaying()) {
+                        if (_sessionState.value !is SpeechSessionState.PausedForAudio) {
+                            _sessionState.value = SpeechSessionState.PausedForAudio(holdId)
+                        }
+                    } else {
+                        if (_sessionState.value is SpeechSessionState.PausedForAudio) {
+                            _sessionState.value = SpeechSessionState.Recording(turnId = holdId, partialText = "")
+                        }
+                        engine.acceptAudioSamples(samples, sampleRate)
+                    }
                 },
                 onError = { err ->
                     audioCapture.stop()
@@ -347,8 +370,12 @@ class SpeechController(
             val engine = activeEngine
             val factory = activeFactory
             if (isHolding && engine != null && factory != null) {
-                audioCapture.stop()
-                startChunkListening(holdId, engine, factory)
+                if (factory.capabilities.usesExternalAudioCapture) {
+                    _sessionState.value = SpeechSessionState.Recording(turnId = holdId, partialText = "")
+                } else {
+                    audioCapture.stop()
+                    startChunkListening(holdId, engine, factory)
+                }
                 return
             }
 

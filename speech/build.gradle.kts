@@ -26,6 +26,9 @@ dependencies {
     implementation(libs.androidx.documentfile)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // Drop-in support for Sherpa-ONNX (.aar / .jar) and future local STT engine libraries.
+    // Prebuilt Sherpa-ONNX Android runtime (com.k2fsa.sherpa.onnx + JNI native libs)
+    implementation("com.bihe0832.android:lib-sherpa-onnx:8.6.10")
+
+    // Optional local drop-in override for custom sherpa-onnx-*.aar
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
 }

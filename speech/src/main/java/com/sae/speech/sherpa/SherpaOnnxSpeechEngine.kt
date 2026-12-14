@@ -1,6 +1,13 @@
 package com.sae.speech.sherpa
 
-import android.content.res.AssetManager
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.sae.speech.api.EngineCapabilities
 import com.sae.speech.api.SpeechConfig
 import com.sae.speech.api.SpeechEngine
@@ -11,39 +18,22 @@ import com.sae.speech.api.SpeechListener
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.lang.reflect.Method
 
 /**
- * Adapter for Sherpa-ONNX streaming Zipformer recognition (`com.k2fsa.sherpa.onnx.OnlineRecognizer`).
- *
- * When `sherpa-onnx-*.aar` (from SaeSTT-Android or k2-fsa/sherpa-onnx releases) is placed in
- * `speech/libs/`, this adapter invokes `OnlineRecognizer` and `OnlineStream` directly against
- * model files stored in app private storage. When the AAR is not yet bundled, `initialize()`
- * reports an explicit `EngineUnavailable` error without substituting fake recognition.
+ * Offline streaming Zipformer adapter backed by Sherpa-ONNX (`com.k2fsa.sherpa.onnx.OnlineRecognizer`).
+ * Processes 16 kHz mono PCM float audio in real time, emits partial previews, and finalizes chunks
+ * quickly on endpoint (~700ms pause) or when Hold-to-Talk is released.
  */
 class SherpaOnnxSpeechEngine : SpeechEngine {
 
     override val capabilities: EngineCapabilities = CAPABILITIES
 
     private var listener: SpeechListener? = null
-    private var recognizer: Any? = null
-    private var activeStream: Any? = null
+    private var recognizer: OnlineRecognizer? = null
+    private var activeStream: OnlineStream? = null
     private var activeConfig: SpeechConfig? = null
     private var lastPartialText: String = ""
     private val lock = Any()
-
-    // Cached reflected methods on OnlineRecognizer & OnlineStream
-    private var createStreamMethod: Method? = null
-    private var isReadyMethod: Method? = null
-    private var decodeMethod: Method? = null
-    private var getResultMethod: Method? = null
-    private var isEndpointMethod: Method? = null
-    private var resetMethod: Method? = null
-    private var releaseRecognizerMethod: Method? = null
-    private var acceptWaveformMethod: Method? = null
-    private var acceptWaveformSampleRateFirst: Boolean = false
-    private var inputFinishedMethod: Method? = null
-    private var releaseStreamMethod: Method? = null
 
     override fun setListener(listener: SpeechListener?) {
         this.listener = listener
@@ -55,7 +45,7 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
 
             if (!isRuntimeClassAvailable()) {
                 val err = SpeechError.EngineUnavailable(
-                    "Sherpa-ONNX runtime AAR is not bundled yet. Place sherpa-onnx-*.aar in speech/libs/ and rebuild."
+                    "Sherpa-ONNX native runtime is unavailable on this device."
                 )
                 listener?.onStateChanged(SpeechEngineState.ERROR)
                 listener?.onError(err)
@@ -90,104 +80,74 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
 
             releaseInternal()
 
-            return@withContext try {
-                val recognizerClass = Class.forName(CLASS_ONLINE_RECOGNIZER)
-                val recognizerConfigClass = Class.forName(CLASS_ONLINE_RECOGNIZER_CONFIG)
-                val modelConfigClass = Class.forName(CLASS_ONLINE_MODEL_CONFIG)
-                val transducerClass = Class.forName(CLASS_ONLINE_TRANSDUCER_CONFIG)
-                val featConfigClass = Class.forName(CLASS_FEATURE_CONFIG)
-
-                val transducer = transducerClass.getDeclaredConstructor().newInstance().apply {
-                    invokeSetter(this, "setEncoder", resolved.encoder.absolutePath)
-                    invokeSetter(this, "setDecoder", resolved.decoder.absolutePath)
-                    invokeSetter(this, "setJoiner", resolved.joiner.absolutePath)
-                }
-
-                val modelConfig = modelConfigClass.getDeclaredConstructor().newInstance().apply {
-                    invokeSetter(this, "setTransducer", transducer)
-                    invokeSetter(this, "setTokens", resolved.tokens.absolutePath)
-                    invokeSetter(this, "setNumThreads", config.numThreads.coerceIn(1, 4))
-                    invokeSetter(this, "setProvider", config.provider)
-                    invokeSetter(this, "setModelType", config.modelType)
-                }
-
-                val featConfig = featConfigClass.getDeclaredConstructor().newInstance().apply {
-                    invokeSetter(this, "setSampleRate", config.sampleRateHz)
-                    invokeSetter(this, "setFeatureDim", 80)
-                }
-
-                val recognizerConfig = recognizerConfigClass.getDeclaredConstructor().newInstance().apply {
-                    invokeSetter(this, "setFeatConfig", featConfig)
-                    invokeSetter(this, "setModelConfig", modelConfig)
-                    invokeSetter(this, "setEnableEndpoint", config.enableEndpoint)
-                }
-
-                val ctor = recognizerClass.constructors.firstOrNull { c ->
-                    c.parameterTypes.size == 2 &&
-                        c.parameterTypes[0] == AssetManager::class.java &&
-                        c.parameterTypes[1] == recognizerConfigClass
-                } ?: recognizerClass.constructors.firstOrNull { c ->
-                    c.parameterTypes.size == 1 && c.parameterTypes[0] == recognizerConfigClass
-                } ?: throw IllegalStateException("Incompatible OnlineRecognizer constructor in Sherpa-ONNX AAR.")
-
-                val instance = if (ctor.parameterTypes.size == 2) {
-                    ctor.newInstance(null, recognizerConfig)
-                } else {
-                    ctor.newInstance(recognizerConfig)
-                }
-
-                val streamClass = Class.forName(CLASS_ONLINE_STREAM)
-                createStreamMethod = recognizerClass.methods.firstOrNull {
-                    it.name == "createStream" && it.parameterTypes.isEmpty()
-                }
-                isReadyMethod = recognizerClass.getMethod("isReady", streamClass)
-                decodeMethod = recognizerClass.getMethod("decode", streamClass)
-                getResultMethod = recognizerClass.getMethod("getResult", streamClass)
-                isEndpointMethod = recognizerClass.methods.firstOrNull {
-                    it.name == "isEndpoint" && it.parameterTypes.contentEquals(arrayOf(streamClass))
-                }
-                resetMethod = recognizerClass.methods.firstOrNull {
-                    it.name == "reset" && it.parameterTypes.contentEquals(arrayOf(streamClass))
-                }
-                releaseRecognizerMethod = recognizerClass.methods.firstOrNull {
-                    it.name == "release" && it.parameterTypes.isEmpty()
-                }
-
-                val acceptSamplesFirst = streamClass.methods.firstOrNull {
-                    it.name == "acceptWaveform" &&
-                        it.parameterTypes.contentEquals(arrayOf(FloatArray::class.java, Int::class.javaPrimitiveType))
-                }
-                val acceptRateFirst = streamClass.methods.firstOrNull {
-                    it.name == "acceptWaveform" &&
-                        it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType, FloatArray::class.java))
-                }
-                if (acceptSamplesFirst != null) {
-                    acceptWaveformMethod = acceptSamplesFirst
-                    acceptWaveformSampleRateFirst = false
-                } else if (acceptRateFirst != null) {
-                    acceptWaveformMethod = acceptRateFirst
-                    acceptWaveformSampleRateFirst = true
-                }
-                inputFinishedMethod = streamClass.methods.firstOrNull {
-                    it.name == "inputFinished" && it.parameterTypes.isEmpty()
-                }
-                releaseStreamMethod = streamClass.methods.firstOrNull {
-                    it.name == "release" && it.parameterTypes.isEmpty()
-                }
-
-                recognizer = instance
-                activeConfig = config
-                listener?.onStateChanged(SpeechEngineState.READY)
-                Result.success(Unit)
-            } catch (ex: Exception) {
-                releaseInternal()
-                val err = SpeechError.RecognitionFailed(
-                    "Failed to initialize Sherpa-ONNX recognizer: ${ex.cause?.message ?: ex.message}"
+            val transducer = OnlineTransducerModelConfig(
+                encoder = resolved.encoder.absolutePath,
+                decoder = resolved.decoder.absolutePath,
+                joiner = resolved.joiner.absolutePath
+            )
+            val featConfig = FeatureConfig(
+                sampleRate = config.sampleRateHz,
+                featureDim = 80
+            )
+            val endpointConfig = EndpointConfig(
+                rule1 = EndpointRule(
+                    mustContainNonSilence = false,
+                    minTrailingSilence = 2.4f,
+                    minUtteranceLength = 0.0f
+                ),
+                rule2 = EndpointRule(
+                    mustContainNonSilence = true,
+                    minTrailingSilence = 0.7f,
+                    minUtteranceLength = 0.0f
+                ),
+                rule3 = EndpointRule(
+                    mustContainNonSilence = false,
+                    minTrailingSilence = 0.0f,
+                    minUtteranceLength = 20.0f
                 )
-                listener?.onStateChanged(SpeechEngineState.ERROR)
-                listener?.onError(err)
-                Result.failure(ex)
+            )
+
+            // Prefer auto-detect ("") first, then fall back to zipformer2 / zipformer if ONNX metadata lacks model_type.
+            val candidateTypes = listOf(config.modelType, "", "zipformer2", "zipformer").distinct()
+            var lastError: Throwable? = null
+
+            for (modelType in candidateTypes) {
+                try {
+                    val modelConfig = OnlineModelConfig(
+                        transducer = transducer,
+                        tokens = resolved.tokens.absolutePath,
+                        numThreads = config.numThreads.coerceIn(1, 4),
+                        debug = false,
+                        provider = config.provider,
+                        modelType = modelType
+                    )
+                    val recognizerConfig = OnlineRecognizerConfig(
+                        featConfig = featConfig,
+                        modelConfig = modelConfig,
+                        enableEndpoint = config.enableEndpoint,
+                        endpointConfig = endpointConfig,
+                        decodingMethod = "greedy_search"
+                    )
+                    val instance = OnlineRecognizer(
+                        assetManager = null,
+                        config = recognizerConfig
+                    )
+                    recognizer = instance
+                    activeConfig = config
+                    listener?.onStateChanged(SpeechEngineState.READY)
+                    return@withContext Result.success(Unit)
+                } catch (ex: Throwable) {
+                    lastError = ex
+                }
             }
+
+            releaseInternal()
+            val err = SpeechError.RecognitionFailed(
+                "Failed to initialize Sherpa-ONNX recognizer: ${lastError?.cause?.message ?: lastError?.message}"
+            )
+            listener?.onStateChanged(SpeechEngineState.ERROR)
+            listener?.onError(err)
+            return@withContext Result.failure(lastError ?: IllegalStateException(err.message))
         }
     }
 
@@ -202,7 +162,7 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
             }
             releaseStreamInternal()
             lastPartialText = ""
-            activeStream = createStreamMethod?.invoke(rec)
+            activeStream = rec.createStream()
             listener?.onStateChanged(SpeechEngineState.LISTENING)
         }
     }
@@ -212,20 +172,25 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
             val rec = recognizer ?: return
             val stream = activeStream ?: return
             try {
-                if (acceptWaveformSampleRateFirst) {
-                    acceptWaveformMethod?.invoke(stream, sampleRateHz, samples)
-                } else {
-                    acceptWaveformMethod?.invoke(stream, samples, sampleRateHz)
+                stream.acceptWaveform(samples = samples, sampleRate = sampleRateHz)
+                while (rec.isReady(stream)) {
+                    rec.decode(stream)
                 }
-                while (isReadyMethod?.invoke(rec, stream) == true) {
-                    decodeMethod?.invoke(rec, stream)
-                }
-                val text = extractResultText(rec, stream)
-                if (text.isNotBlank() && text != lastPartialText) {
+
+                val text = rec.getResult(stream).text.trim()
+                if (rec.isEndpoint(stream)) {
+                    rec.reset(stream)
+                    lastPartialText = ""
+                    if (text.isNotEmpty()) {
+                        listener?.onFinalResult(text)
+                    } else {
+                        listener?.onPartialResult("")
+                    }
+                } else if (text != lastPartialText) {
                     lastPartialText = text
                     listener?.onPartialResult(text)
                 }
-            } catch (ex: Exception) {
+            } catch (ex: Throwable) {
                 listener?.onError(
                     SpeechError.RecognitionFailed(ex.cause?.message ?: ex.message ?: "Decode error")
                 )
@@ -243,16 +208,16 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
             }
             listener?.onStateChanged(SpeechEngineState.PROCESSING)
             try {
-                inputFinishedMethod?.invoke(stream)
-                while (isReadyMethod?.invoke(rec, stream) == true) {
-                    decodeMethod?.invoke(rec, stream)
+                stream.inputFinished()
+                while (rec.isReady(stream)) {
+                    rec.decode(stream)
                 }
-                val finalText = extractResultText(rec, stream).ifBlank { lastPartialText }.trim()
+                val finalText = rec.getResult(stream).text.ifBlank { lastPartialText }.trim()
                 releaseStreamInternal()
                 lastPartialText = ""
                 listener?.onStateChanged(SpeechEngineState.READY)
                 listener?.onFinalResult(finalText)
-            } catch (ex: Exception) {
+            } catch (ex: Throwable) {
                 releaseStreamInternal()
                 lastPartialText = ""
                 listener?.onStateChanged(SpeechEngineState.ERROR)
@@ -280,19 +245,11 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
         }
     }
 
-    private fun extractResultText(rec: Any, stream: Any): String {
-        val resultObj = getResultMethod?.invoke(rec, stream) ?: return ""
-        val getText = resultObj.javaClass.methods.firstOrNull {
-            it.name == "getText" && it.parameterTypes.isEmpty()
-        }
-        return (getText?.invoke(resultObj) as? String).orEmpty()
-    }
-
     private fun releaseStreamInternal() {
         activeStream?.let { stream ->
             try {
-                releaseStreamMethod?.invoke(stream)
-            } catch (_: Exception) {
+                stream.release()
+            } catch (_: Throwable) {
             }
         }
         activeStream = null
@@ -302,20 +259,13 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
         releaseStreamInternal()
         recognizer?.let { rec ->
             try {
-                releaseRecognizerMethod?.invoke(rec)
-            } catch (_: Exception) {
+                rec.release()
+            } catch (_: Throwable) {
             }
         }
         recognizer = null
         activeConfig = null
         lastPartialText = ""
-    }
-
-    private fun invokeSetter(target: Any, methodName: String, value: Any) {
-        val method = target.javaClass.methods.firstOrNull {
-            it.name == methodName && it.parameterTypes.size == 1
-        } ?: return
-        method.invoke(target, value)
     }
 
     private data class ResolvedTransducerFiles(
@@ -326,28 +276,27 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
     )
 
     private fun resolveTransducerFiles(dir: File): ResolvedTransducerFiles? {
-        val files = dir.listFiles()?.filter { it.isFile && it.length() > 0L }.orEmpty()
+        val files = dir.walkTopDown()
+            .maxDepth(2)
+            .filter { it.isFile && it.length() > 0L }
+            .toList()
         val tokens = files.firstOrNull { it.name.equals("tokens.txt", ignoreCase = true) } ?: return null
-        val encoder = files.firstOrNull {
-            it.name.startsWith("encoder", ignoreCase = true) && it.name.endsWith(".onnx", ignoreCase = true)
-        } ?: return null
-        val decoder = files.firstOrNull {
-            it.name.startsWith("decoder", ignoreCase = true) && it.name.endsWith(".onnx", ignoreCase = true)
-        } ?: return null
-        val joiner = files.firstOrNull {
-            it.name.startsWith("joiner", ignoreCase = true) && it.name.endsWith(".onnx", ignoreCase = true)
-        } ?: return null
+        val encoder = findPreferredOnnx(files, "encoder") ?: return null
+        val decoder = findPreferredOnnx(files, "decoder") ?: return null
+        val joiner = findPreferredOnnx(files, "joiner") ?: return null
         return ResolvedTransducerFiles(tokens, encoder, decoder, joiner)
     }
 
-    companion object {
-        private const val CLASS_ONLINE_RECOGNIZER = "com.k2fsa.sherpa.onnx.OnlineRecognizer"
-        private const val CLASS_ONLINE_RECOGNIZER_CONFIG = "com.k2fsa.sherpa.onnx.OnlineRecognizerConfig"
-        private const val CLASS_ONLINE_MODEL_CONFIG = "com.k2fsa.sherpa.onnx.OnlineModelConfig"
-        private const val CLASS_ONLINE_TRANSDUCER_CONFIG = "com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig"
-        private const val CLASS_FEATURE_CONFIG = "com.k2fsa.sherpa.onnx.FeatureConfig"
-        private const val CLASS_ONLINE_STREAM = "com.k2fsa.sherpa.onnx.OnlineStream"
+    private fun findPreferredOnnx(files: List<File>, prefix: String): File? {
+        val matches = files.filter {
+            it.name.startsWith(prefix, ignoreCase = true) && it.name.endsWith(".onnx", ignoreCase = true)
+        }
+        // Prefer int8 quantized models for mobile RAM/speed when both int8 and fp32 exist
+        return matches.firstOrNull { it.name.contains(".int8.", ignoreCase = true) }
+            ?: matches.firstOrNull()
+    }
 
+    companion object {
         val CAPABILITIES = EngineCapabilities(
             engineId = "sherpa-onnx-zipformer",
             displayName = "Sherpa-ONNX Streaming Zipformer",
@@ -361,7 +310,7 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
 
         fun isRuntimeClassAvailable(): Boolean {
             return try {
-                Class.forName(CLASS_ONLINE_RECOGNIZER)
+                Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer")
                 true
             } catch (_: Throwable) {
                 false
@@ -379,7 +328,7 @@ class SherpaOnnxEngineFactory : SpeechEngineFactory {
         return if (isRuntimeAvailable()) {
             "Sherpa-ONNX native runtime ready"
         } else {
-            "Awaiting sherpa-onnx-*.aar in speech/libs/"
+            "Sherpa-ONNX native runtime unavailable"
         }
     }
 

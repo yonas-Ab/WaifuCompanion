@@ -33,6 +33,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +77,8 @@ fun HoldToTalkPanel(
     }
     var permissionDeniedNotice by remember { mutableStateOf(false) }
     var dragCancelling by remember { mutableStateOf(false) }
+    val currentOnPartial by rememberUpdatedState(onPartialTranscript)
+    val currentOnFinal by rememberUpdatedState(onSendFinalTranscript)
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -280,7 +283,7 @@ fun HoldToTalkPanel(
                         .height(48.dp)
                         .clip(RoundedCornerShape(24.dp))
                         .background(buttonContainerColor)
-                        .pointerInput(speechState) {
+                        .pointerInput(Unit) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 val hasPerm = ContextCompat.checkSelfPermission(
@@ -295,8 +298,8 @@ fun HoldToTalkPanel(
                                 dragCancelling = false
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 speechController.beginHoldToTalk(
-                                    onPartialPreview = onPartialTranscript,
-                                    onChunkFinalized = onSendFinalTranscript
+                                    onPartialPreview = { partial -> currentOnPartial(partial) },
+                                    onChunkFinalized = { id, text -> currentOnFinal(id, text) }
                                 )
 
                                 var cancelledByGesture = false
@@ -320,7 +323,9 @@ fun HoldToTalkPanel(
                                 if (cancelledByGesture) {
                                     speechController.cancelHoldToTalk()
                                 } else {
-                                    speechController.finishHoldToTalk(onFinalized = onSendFinalTranscript)
+                                    speechController.finishHoldToTalk(
+                                        onFinalized = { id, text -> currentOnFinal(id, text) }
+                                    )
                                 }
                             }
                         }
