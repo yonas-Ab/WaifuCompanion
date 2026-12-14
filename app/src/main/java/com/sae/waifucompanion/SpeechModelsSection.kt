@@ -61,6 +61,13 @@ fun SpeechModelsSection(
     val activeFactory = remember(selectedEngineId) {
         speechController.registry.getById(selectedEngineId) ?: speechController.registry.defaultFactory()
     }
+    val modelTargetFactory = remember(activeFactory, factories) {
+        if (activeFactory.capabilities.requiresLocalModel) {
+            activeFactory
+        } else {
+            factories.firstOrNull { it.capabilities.requiresLocalModel } ?: activeFactory
+        }
+    }
 
     var showDownloadDialog by remember { mutableStateOf(false) }
     var downloadName by remember { mutableStateOf("") }
@@ -80,7 +87,7 @@ fun SpeechModelsSection(
             scope.launch {
                 val res = speechController.modelManager.importFromDirectoryUri(
                     treeUri = uri,
-                    capabilities = activeFactory.capabilities
+                    capabilities = modelTargetFactory.capabilities
                 )
                 Toast.makeText(
                     context,
@@ -101,7 +108,7 @@ fun SpeechModelsSection(
             scope.launch {
                 val res = speechController.modelManager.importFromZipUri(
                     zipUri = uri,
-                    capabilities = activeFactory.capabilities
+                    capabilities = modelTargetFactory.capabilities
                 )
                 Toast.makeText(
                     context,
@@ -173,11 +180,13 @@ fun SpeechModelsSection(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Text(
-                                text = "Required: ${factory.capabilities.requiredFiles.joinToString(", ")}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            if (factory.capabilities.requiredFiles.isNotEmpty()) {
+                                Text(
+                                    text = "Required: ${factory.capabilities.requiredFiles.joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
@@ -228,7 +237,16 @@ fun SpeechModelsSection(
 
                 OutlinedButton(
                     enabled = !modelState.isBusy,
-                    onClick = { zipPicker.launch(arrayOf("application/zip", "application/x-zip-compressed")) },
+                    onClick = {
+                        zipPicker.launch(
+                            arrayOf(
+                                "application/zip",
+                                "application/x-zip-compressed",
+                                "application/x-zip",
+                                "application/octet-stream"
+                            )
+                        )
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -356,7 +374,7 @@ fun SpeechModelsSection(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Enter a ZIP archive URL containing ${activeFactory.capabilities.requiredFiles.joinToString(", ")}. If validation fails, your existing active model stays untouched.",
+                        "Enter a ZIP archive URL containing ${modelTargetFactory.capabilities.requiredFiles.joinToString(", ")}. If validation fails, your existing active model stays untouched.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
@@ -378,14 +396,14 @@ fun SpeechModelsSection(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        val name = downloadName
-                        val url = downloadUrl
+                        val name = downloadName.trim()
+                        val url = downloadUrl.trim()
                         showDownloadDialog = false
                         scope.launch {
                             val res = speechController.modelManager.downloadZipFromUrl(
                                 modelName = name,
                                 zipUrl = url,
-                                capabilities = activeFactory.capabilities
+                                capabilities = modelTargetFactory.capabilities
                             )
                             Toast.makeText(
                                 context,

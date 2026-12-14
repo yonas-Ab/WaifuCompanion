@@ -67,7 +67,7 @@ class SettingsRepository(private val context: Context) {
         it[KEY_SAECORE_TLS] ?: false
     }
     val selectedSpeechEngineFlow: Flow<String> = context.dataStore.data.map {
-        it[KEY_SPEECH_ENGINE] ?: "sherpa-onnx-zipformer"
+        it[KEY_SPEECH_ENGINE] ?: "android-builtin-stt"
     }
     val isDarkThemeFlow: Flow<Boolean> = context.dataStore.data.map { it[KEY_DARK_THEME] ?: true }
     val keepScreenOnFlow: Flow<Boolean> = context.dataStore.data.map { it[KEY_KEEP_SCREEN_ON] ?: false }

@@ -82,6 +82,10 @@ fun HoldToTalkPanel(
 
     val speechState by speechController.sessionState.collectAsState()
     val modelState by speechController.modelManager.state.collectAsState()
+    val selectedEngineId by speechController.selectedEngineId.collectAsState()
+    val activeFactory = remember(selectedEngineId) {
+        speechController.registry.getById(selectedEngineId) ?: speechController.registry.defaultFactory()
+    }
     var permissionDeniedNotice by remember { mutableStateOf(false) }
     var dragCancelling by remember { mutableStateOf(false) }
 
@@ -341,7 +345,8 @@ fun HoldToTalkPanel(
                     isRecording -> "Listening... Release to Send"
                     isFinalizing -> "Processing..."
                     assistantTurn.isStreaming -> "SaeCore Responding..."
-                    modelState.activeModelId == null -> "Hold to Talk (No Model)"
+                    activeFactory.capabilities.requiresLocalModel && modelState.activeModelId == null ->
+                        "Hold to Talk (No Model)"
                     else -> "Hold to Talk"
                 }
 

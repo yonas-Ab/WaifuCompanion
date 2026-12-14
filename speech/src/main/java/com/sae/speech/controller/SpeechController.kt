@@ -36,7 +36,7 @@ sealed class SpeechSessionState {
  */
 class SpeechController(
     private val context: Context,
-    val registry: SpeechEngineRegistry = SpeechEngineRegistry(),
+    val registry: SpeechEngineRegistry = SpeechEngineRegistry(context),
     val modelManager: ModelManager = ModelManager(context)
 ) {
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
@@ -53,6 +53,7 @@ class SpeechController(
     private var initializedModelPath: String? = null
     private var currentTurnId: String? = null
     private var pendingFinalizeCallback: ((turnId: String, finalText: String) -> Unit)? = null
+    private var earlyFinalResult: Pair<String, String>? = null
     private var cancelledTurnId: String? = null
     private val emittedTurnIds = HashSet<String>()
 
@@ -88,13 +89,14 @@ class SpeechController(
         val factory = registry.getById(_selectedEngineId.value) ?: registry.defaultFactory()
         if (!factory.isRuntimeAvailable()) {
             _sessionState.value = SpeechSessionState.Error(
-                "Sherpa-ONNX runtime AAR is missing. Add sherpa-onnx-*.aar to speech/libs/ and import a Zipformer model."
+                factory.runtimeStatusSummary()
             )
             return
         }
 
-        val activeModel = modelManager.getActiveModel(factory.engineId)
-        if (activeModel == null) {
+        val requiresModel = factory.capabilities.requiresLocalModel
+        val activeModel = if (requiresModel) modelManager.getActiveModel(factory.engineId) else null
+        if (requiresModel && activeModel == null) {
             _sessionState.value = SpeechSessionState.Error(
                 "No active STT model installed. Open Settings -> Speech & Models to import or download a model."
             )
@@ -105,6 +107,7 @@ class SpeechController(
         currentTurnId = turnId
         cancelledTurnId = null
         pendingFinalizeCallback = null
+        earlyFinalResult = null
 
         scope.launch {
             _sessionState.value = SpeechSessionState.Initializing
@@ -119,10 +122,11 @@ class SpeechController(
             }
 
             val engine = activeEngine ?: return@launch
-            if (initializedModelPath != activeModel.directoryPath) {
+            val targetModelPath = activeModel?.directoryPath ?: "__builtin__"
+            if (initializedModelPath != targetModelPath) {
                 val initResult = engine.initialize(
                     SpeechConfig(
-                        modelDirectoryPath = activeModel.directoryPath,
+                        modelDirectoryPath = activeModel?.directoryPath.orEmpty(),
                         sampleRateHz = factory.capabilities.sampleRateHz,
                         numThreads = 2
                     )
@@ -133,7 +137,7 @@ class SpeechController(
                     }
                     return@launch
                 }
-                initializedModelPath = activeModel.directoryPath
+                initializedModelPath = targetModelPath
             }
 
             // User may have already released or cancelled while initializing
@@ -144,26 +148,30 @@ class SpeechController(
             }
 
             engine.startListening()
-            val started = audioCapture.start(
-                context = context,
-                scope = scope,
-                onSamples = { samples, sampleRate ->
-                    engine.acceptAudioSamples(samples, sampleRate)
-                },
-                onError = { err ->
-                    audioCapture.stop()
-                    engine.cancelListening()
-                    if (currentTurnId == turnId) {
-                        currentTurnId = null
-                        _sessionState.value = SpeechSessionState.Error(err.message, err.recoverable)
+            if (factory.capabilities.usesExternalAudioCapture) {
+                val started = audioCapture.start(
+                    context = context,
+                    scope = scope,
+                    onSamples = { samples, sampleRate ->
+                        engine.acceptAudioSamples(samples, sampleRate)
+                    },
+                    onError = { err ->
+                        audioCapture.stop()
+                        engine.cancelListening()
+                        if (currentTurnId == turnId) {
+                            currentTurnId = null
+                            _sessionState.value = SpeechSessionState.Error(err.message, err.recoverable)
+                        }
                     }
+                )
+                if (started) {
+                    _sessionState.value = SpeechSessionState.Recording(turnId = turnId, partialText = "")
+                } else {
+                    engine.cancelListening()
+                    currentTurnId = null
                 }
-            )
-            if (started) {
-                _sessionState.value = SpeechSessionState.Recording(turnId = turnId, partialText = "")
             } else {
-                engine.cancelListening()
-                currentTurnId = null
+                _sessionState.value = SpeechSessionState.Recording(turnId = turnId, partialText = "")
             }
         }
     }
@@ -182,6 +190,20 @@ class SpeechController(
             return
         }
 
+        // If the engine already produced onResults() before finger release, emit immediately.
+        val buffered = earlyFinalResult
+        if (buffered != null && buffered.first == turnId) {
+            earlyFinalResult = null
+            currentTurnId = null
+            pendingFinalizeCallback = null
+            audioCapture.stop()
+            _sessionState.value = SpeechSessionState.Idle
+            if (emittedTurnIds.add(turnId) && buffered.second.isNotBlank()) {
+                onFinalized(turnId, buffered.second)
+            }
+            return
+        }
+
         pendingFinalizeCallback = onFinalized
         _sessionState.value = SpeechSessionState.Finalizing(
             turnId = turnId,
@@ -196,6 +218,7 @@ class SpeechController(
         cancelledTurnId = turnId
         currentTurnId = null
         pendingFinalizeCallback = null
+        earlyFinalResult = null
         audioCapture.stop()
         activeEngine?.cancelListening()
         _sessionState.value = SpeechSessionState.Idle
@@ -212,6 +235,7 @@ class SpeechController(
         releaseEngineInternal()
         currentTurnId = null
         pendingFinalizeCallback = null
+        earlyFinalResult = null
         _sessionState.value = SpeechSessionState.Idle
     }
 
@@ -238,20 +262,44 @@ class SpeechController(
         override fun onFinalResult(text: String) {
             val turnId = currentTurnId
             val callback = pendingFinalizeCallback
-            currentTurnId = null
-            pendingFinalizeCallback = null
 
             if (turnId == null || cancelledTurnId == turnId) {
+                currentTurnId = null
+                pendingFinalizeCallback = null
+                earlyFinalResult = null
                 _sessionState.value = SpeechSessionState.Idle
                 return
             }
+
+            val cleaned = text.trim()
+
+            // If finger is still held down (Recording state, no callback yet), keep locally until release
+            if (callback == null && _sessionState.value is SpeechSessionState.Recording) {
+                if (cleaned.isEmpty()) {
+                    currentTurnId = null
+                    earlyFinalResult = null
+                    _sessionState.value = SpeechSessionState.Error(
+                        "No recognizable speech detected. Hold and speak clearly."
+                    )
+                } else {
+                    earlyFinalResult = turnId to cleaned
+                    _sessionState.value = SpeechSessionState.Recording(
+                        turnId = turnId,
+                        partialText = cleaned
+                    )
+                }
+                return
+            }
+
+            currentTurnId = null
+            pendingFinalizeCallback = null
+            earlyFinalResult = null
 
             if (!emittedTurnIds.add(turnId)) {
                 _sessionState.value = SpeechSessionState.Idle
                 return
             }
 
-            val cleaned = text.trim()
             if (cleaned.isEmpty()) {
                 _sessionState.value = SpeechSessionState.Error(
                     "No recognizable speech detected. Hold and speak clearly."
@@ -267,6 +315,7 @@ class SpeechController(
             audioCapture.stop()
             currentTurnId = null
             pendingFinalizeCallback = null
+            earlyFinalResult = null
             _sessionState.value = SpeechSessionState.Error(error.message, error.recoverable)
         }
     }

@@ -13,7 +13,9 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.IBinder
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -26,8 +28,11 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import com.sae.network.SaeCoreClient
+import com.sae.speech.controller.SpeechController
+import com.sae.speech.controller.SpeechSessionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,19 +50,25 @@ class FloatingWaifuService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private lateinit var windowManager: WindowManager
     private lateinit var repository: SettingsRepository
+    private lateinit var speechController: SpeechController
+
     private var rootView: FrameLayout? = null
     private var webView: WebView? = null
     private var params: WindowManager.LayoutParams? = null
     private var header: LinearLayout? = null
     private var resizeHandle: ImageButton? = null
+    private var holdToTalkButton: TextView? = null
     private var restoreButton: ImageButton? = null
+
     private var normalWidth = 0
     private var normalHeight = 0
     private var isMinimized = false
     private var isPassThrough = false
+    private var isPttDragCancelling = false
 
     companion object {
         const val ACTION_STOP_OVERLAY = "com.sae.waifucompanion.STOP_OVERLAY"
+        const val ACTION_LOCK_OVERLAY = "com.sae.waifucompanion.LOCK_OVERLAY"
         const val ACTION_UNLOCK_OVERLAY = "com.sae.waifucompanion.UNLOCK_OVERLAY"
         private const val NOTIFICATION_CHANNEL_ID = "sae_overlay_channel"
         private const val NOTIFICATION_ID = 4040
@@ -73,6 +84,7 @@ class FloatingWaifuService : Service() {
         _isRunning.value = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         repository = SettingsRepository(applicationContext)
+        speechController = SpeechController(applicationContext)
         startForeground(NOTIFICATION_ID, buildNotification(isLocked = false))
 
         // Do not start or keep the floating window unless the configured Sae server port is open.
@@ -86,6 +98,7 @@ class FloatingWaifuService : Service() {
             }
             createFloatingView("http://$ip:$port")
             observeOverlaySettings()
+            observeSpeechState()
         }
     }
 
@@ -93,7 +106,7 @@ class FloatingWaifuService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 NOTIFICATION_CHANNEL_ID,
-                "Sae Waifu Overlay Service",
+                "sae Floating Overlay",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -110,32 +123,36 @@ class FloatingWaifuService : Service() {
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
-            .setContentTitle("Sae AI Waifu Overlay")
+        val toggleActionIntent = Intent(this, FloatingWaifuService::class.java).apply {
+            action = if (isLocked) ACTION_UNLOCK_OVERLAY else ACTION_LOCK_OVERLAY
+        }
+        val togglePendingIntent = PendingIntent.getService(
+            this, if (isLocked) 1 else 2, toggleActionIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val toggleLabel = if (isLocked) "Overlay Mode" else "Passthrough"
+        val toggleIcon = if (isLocked) {
+            android.R.drawable.ic_partial_secure
+        } else {
+            android.R.drawable.ic_lock_idle_lock
+        }
+
+        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+            .setContentTitle("sae Floating Companion")
             .setContentText(
                 if (isLocked) {
-                    "Overlay locked (touches pass through)."
+                    "Passthrough ON — touches go through. Tap Overlay Mode to interact."
                 } else {
-                    "Avatar is floating on your screen."
+                    "Overlay Mode ON — tap Passthrough to lock & click behind."
                 }
             )
             .setSmallIcon(android.R.drawable.ic_menu_camera)
             .setContentIntent(activityPendingIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Close Overlay", stopPendingIntent)
+            .addAction(toggleIcon, toggleLabel, togglePendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Close", stopPendingIntent)
             .setOngoing(true)
-
-        if (isLocked) {
-            val unlockIntent = Intent(this, FloatingWaifuService::class.java).apply {
-                action = ACTION_UNLOCK_OVERLAY
-            }
-            val unlockPendingIntent = PendingIntent.getService(
-                this, 1, unlockIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-            )
-            builder.addAction(android.R.drawable.ic_lock_idle_lock, "Unlock Touches", unlockPendingIntent)
-        }
-
-        return builder.build()
+            .build()
     }
 
     private fun refreshNotification() {
@@ -148,6 +165,11 @@ class FloatingWaifuService : Service() {
             ACTION_STOP_OVERLAY -> {
                 stopSelf()
                 return START_NOT_STICKY
+            }
+            ACTION_LOCK_OVERLAY -> {
+                serviceScope.launch {
+                    repository.setOverlayPassThrough(true)
+                }
             }
             ACTION_UNLOCK_OVERLAY -> {
                 serviceScope.launch {
@@ -177,22 +199,82 @@ class FloatingWaifuService : Service() {
                 refreshNotification()
             }
         }
+
+        serviceScope.launch {
+            repository.selectedSpeechEngineFlow.collectLatest { engineId ->
+                val chosen = speechController.registry.getById(engineId)
+                val resolvedId = if (chosen != null && chosen.isRuntimeAvailable()) {
+                    chosen.engineId
+                } else {
+                    speechController.registry.defaultFactory().engineId
+                }
+                speechController.selectEngine(resolvedId)
+            }
+        }
+    }
+
+    private fun observeSpeechState() {
+        serviceScope.launch {
+            speechController.sessionState.collectLatest { state ->
+                if (state is SpeechSessionState.Error) {
+                    Toast.makeText(applicationContext, state.message, Toast.LENGTH_SHORT).show()
+                    speechController.clearError()
+                }
+                updateHoldToTalkButtonUi(state)
+            }
+        }
+    }
+
+    private fun updateHoldToTalkButtonUi(state: SpeechSessionState) {
+        val btn = holdToTalkButton ?: return
+        when {
+            isPttDragCancelling -> {
+                btn.text = "Release to Cancel"
+                btn.background = pttPillBackground(Color.argb(235, 165, 36, 48), Color.argb(220, 255, 160, 165))
+            }
+            state is SpeechSessionState.Initializing -> {
+                btn.text = "Preparing STT..."
+                btn.background = pttPillBackground(Color.argb(225, 58, 52, 92), Color.argb(200, 195, 185, 255))
+            }
+            state is SpeechSessionState.Recording -> {
+                val partial = state.partialText.trim()
+                btn.text = if (partial.isEmpty()) {
+                    "Listening... Release to Send"
+                } else {
+                    "\"$partial\" • Release"
+                }
+                btn.background = pttPillBackground(Color.argb(235, 138, 42, 68), Color.argb(220, 255, 180, 196))
+            }
+            state is SpeechSessionState.Finalizing -> {
+                btn.text = "Sending..."
+                btn.background = pttPillBackground(Color.argb(225, 42, 82, 118), Color.argb(210, 168, 218, 255))
+            }
+            else -> {
+                btn.text = "Hold to Talk"
+                btn.background = pttPillBackground(Color.argb(220, 26, 34, 62), Color.argb(180, 130, 165, 255))
+            }
+        }
     }
 
     private fun applyPassThroughState(locked: Boolean) {
         val root = rootView ?: return
         val windowParams = params ?: return
         if (locked) {
+            if (speechController.isSpeechActive()) {
+                speechController.cancelHoldToTalk()
+            }
             windowParams.flags = windowParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             if (!isMinimized) {
                 header?.visibility = View.GONE
                 resizeHandle?.visibility = View.GONE
+                holdToTalkButton?.visibility = View.GONE
             }
         } else {
             windowParams.flags = windowParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
             if (!isMinimized) {
                 header?.visibility = View.VISIBLE
                 resizeHandle?.visibility = View.VISIBLE
+                holdToTalkButton?.visibility = View.VISIBLE
             }
         }
         if (root.isAttachedToWindow) {
@@ -267,6 +349,23 @@ class FloatingWaifuService : Service() {
         }
         toolbar.addView(moveHandle, LinearLayout.LayoutParams(0, dp(48), 1f))
 
+        val passthroughBtn = ImageButton(this).apply {
+            setImageResource(android.R.drawable.ic_lock_idle_lock)
+            setBackgroundColor(Color.TRANSPARENT)
+            contentDescription = "Switch to passthrough mode"
+            setOnClickListener {
+                serviceScope.launch {
+                    repository.setOverlayPassThrough(true)
+                }
+                Toast.makeText(
+                    applicationContext,
+                    "Passthrough ON — tap Overlay Mode in notification to interact again.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        toolbar.addView(passthroughBtn, LinearLayout.LayoutParams(dp(48), dp(48)))
+
         val minimize = ImageButton(this).apply {
             setImageResource(android.R.drawable.ic_menu_view)
             setBackgroundColor(Color.TRANSPARENT)
@@ -291,6 +390,29 @@ class FloatingWaifuService : Service() {
             )
         )
 
+        val pttBtn = TextView(this).apply {
+            text = "Hold to Talk"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(16), 0, dp(16), 0)
+            background = pttPillBackground(Color.argb(220, 26, 34, 62), Color.argb(180, 130, 165, 255))
+            contentDescription = "Hold to talk and send speech to companion"
+        }
+        holdToTalkButton = pttBtn
+        val pttLayoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            dp(48),
+            Gravity.BOTTOM or Gravity.START
+        ).apply {
+            leftMargin = dp(8)
+            bottomMargin = dp(6)
+            rightMargin = dp(60)
+        }
+        root.addView(pttBtn, pttLayoutParams)
+
         val resize = ImageButton(this).apply {
             setImageResource(android.R.drawable.ic_menu_crop)
             setBackgroundColor(Color.argb(210, 20, 24, 40))
@@ -302,14 +424,74 @@ class FloatingWaifuService : Service() {
         val restore = ImageButton(this).apply {
             contentDescription = "Restore floating companion"
             visibility = View.GONE
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.rgb(38, 48, 82))
-                setStroke(dp(2), Color.WHITE)
-            }
+            background = circleBackground()
         }
         restoreButton = restore
         root.addView(restore, FrameLayout.LayoutParams(dp(68), dp(68), Gravity.CENTER))
+
+        val cancelThresholdPx = dp(64).toFloat()
+        var pttDownX = 0f
+        var pttDownY = 0f
+        var pttSessionActive = false
+        pttBtn.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (!speechController.hasRecordAudioPermission()) {
+                        Toast.makeText(
+                            applicationContext,
+                            "Microphone permission is required. Enable it in Settings.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        return@setOnTouchListener true
+                    }
+                    pttDownX = event.rawX
+                    pttDownY = event.rawY
+                    isPttDragCancelling = false
+                    pttSessionActive = true
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    speechController.beginHoldToTalk()
+                    updateHoldToTalkButtonUi(speechController.sessionState.value)
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!pttSessionActive) return@setOnTouchListener true
+                    val dx = event.rawX - pttDownX
+                    val dy = event.rawY - pttDownY
+                    val shouldCancel = dy < -cancelThresholdPx || dx < -cancelThresholdPx
+                    if (shouldCancel != isPttDragCancelling) {
+                        isPttDragCancelling = shouldCancel
+                        updateHoldToTalkButtonUi(speechController.sessionState.value)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!pttSessionActive) return@setOnTouchListener true
+                    pttSessionActive = false
+                    val shouldCancel = isPttDragCancelling
+                    isPttDragCancelling = false
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    if (shouldCancel) {
+                        speechController.cancelHoldToTalk()
+                    } else {
+                        speechController.finishHoldToTalk { _, finalText ->
+                            webView?.let { targetWebView ->
+                                sendSttToSaeWebView(targetWebView, finalText)
+                            }
+                        }
+                    }
+                    updateHoldToTalkButtonUi(speechController.sessionState.value)
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    pttSessionActive = false
+                    isPttDragCancelling = false
+                    speechController.cancelHoldToTalk()
+                    updateHoldToTalkButtonUi(speechController.sessionState.value)
+                    true
+                }
+                else -> false
+            }
+        }
 
         var dragX = 0
         var dragY = 0
@@ -370,12 +552,16 @@ class FloatingWaifuService : Service() {
         }
 
         minimize.setOnClickListener {
+            if (speechController.isSpeechActive()) {
+                speechController.cancelHoldToTalk()
+            }
             normalWidth = windowParams.width
             normalHeight = windowParams.height
             isMinimized = true
             web.visibility = View.GONE
             toolbar.visibility = View.GONE
             resize.visibility = View.GONE
+            pttBtn.visibility = View.GONE
             restore.visibility = View.VISIBLE
             windowParams.width = dp(68)
             windowParams.height = dp(68)
@@ -437,11 +623,19 @@ class FloatingWaifuService : Service() {
         if (!isPassThrough) {
             header?.visibility = View.VISIBLE
             resizeHandle?.visibility = View.VISIBLE
+            holdToTalkButton?.visibility = View.VISIBLE
         }
         restoreButton?.visibility = View.GONE
         windowParams.width = normalWidth
         windowParams.height = normalHeight
         windowManager.updateViewLayout(root, windowParams)
+    }
+
+    private fun pttPillBackground(fillColor: Int, strokeColor: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(24).toFloat()
+        setColor(fillColor)
+        setStroke(dp(1), strokeColor)
     }
 
     private fun circleBackground() = GradientDrawable().apply {
@@ -455,6 +649,7 @@ class FloatingWaifuService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         _isRunning.value = false
+        speechController.releaseEngine()
         serviceScope.cancel()
         rootView?.let { if (it.isAttachedToWindow) windowManager.removeView(it) }
         webView?.destroy()

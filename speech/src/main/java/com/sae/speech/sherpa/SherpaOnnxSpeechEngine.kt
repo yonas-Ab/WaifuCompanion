@@ -327,7 +327,7 @@ class SherpaOnnxSpeechEngine : SpeechEngine {
 
     private fun resolveTransducerFiles(dir: File): ResolvedTransducerFiles? {
         val files = dir.listFiles()?.filter { it.isFile && it.length() > 0L }.orEmpty()
-        val tokens = files.firstOrNull { it.name == "tokens.txt" } ?: return null
+        val tokens = files.firstOrNull { it.name.equals("tokens.txt", ignoreCase = true) } ?: return null
         val encoder = files.firstOrNull {
             it.name.startsWith("encoder", ignoreCase = true) && it.name.endsWith(".onnx", ignoreCase = true)
         } ?: return null

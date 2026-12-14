@@ -131,7 +131,7 @@ class ModelManager(private val context: Context) {
         zipUrl: String,
         capabilities: EngineCapabilities
     ): Result<InstalledSpeechModel> = withContext(Dispatchers.IO) {
-        val cleanUrl = zipUrl.trim()
+        val cleanUrl = zipUrl.trim().trim('"', '\'', '`', ' ')
         if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
             return@withContext Result.failure(IllegalArgumentException("Enter a valid http:// or https:// model URL."))
         }
@@ -287,18 +287,24 @@ class ModelManager(private val context: Context) {
     }
 
     private fun matchesWildcard(fileName: String, pattern: String): Boolean {
-        val regex = Regex(
-            "^" + Regex.escape(pattern).replace("\\*", ".*") + "$",
-            RegexOption.IGNORE_CASE
-        )
-        return regex.matches(fileName)
+        val regexPattern = buildString {
+            append("^")
+            pattern.split("*").forEachIndexed { index, part ->
+                if (index > 0) append(".*")
+                if (part.isNotEmpty()) append(Regex.escape(part))
+            }
+            append("$")
+        }
+        return Regex(regexPattern, RegexOption.IGNORE_CASE).matches(fileName)
     }
 
-    private fun copyDocumentFiles(folder: DocumentFile, targetDir: File): Int {
+    private fun copyDocumentFiles(folder: DocumentFile, targetDir: File, depth: Int = 0): Int {
         var count = 0
         for (entry in folder.listFiles()) {
+            val entryName = entry.name ?: continue
+            if (entryName == "__MACOSX") continue
             if (entry.isFile) {
-                val safeName = sanitizeFilename(entry.name ?: continue)
+                val safeName = sanitizeFilename(entryName)
                 val dest = File(targetDir, safeName)
                 context.contentResolver.openInputStream(entry.uri)?.use { input ->
                     FileOutputStream(dest).use { output ->
@@ -306,6 +312,8 @@ class ModelManager(private val context: Context) {
                     }
                     count++
                 }
+            } else if (entry.isDirectory && depth < 2) {
+                count += copyDocumentFiles(entry, targetDir, depth + 1)
             }
         }
         return count
@@ -335,15 +343,23 @@ class ModelManager(private val context: Context) {
     }
 
     private fun flattenSingleSubdirectoryIfNeeded(stagingDir: File) {
-        val entries = stagingDir.listFiles()?.toList().orEmpty()
-        if (entries.size == 1 && entries[0].isDirectory) {
-            val nested = entries[0]
-            nested.listFiles()?.forEach { child ->
-                if (child.isFile) {
-                    child.renameTo(File(stagingDir, child.name))
+        File(stagingDir, "__MACOSX").takeIf { it.exists() }?.deleteRecursively()
+        repeat(3) {
+            val entries = stagingDir.listFiles()
+                ?.filter { it.name != "__MACOSX" }
+                .orEmpty()
+            if (entries.size == 1 && entries[0].isDirectory) {
+                val nested = entries[0]
+                nested.listFiles()?.forEach { child ->
+                    val target = File(stagingDir, child.name)
+                    if (!child.renameTo(target)) {
+                        child.copyRecursively(target, overwrite = true)
+                    }
                 }
+                nested.deleteRecursively()
+            } else {
+                return
             }
-            nested.deleteRecursively()
         }
     }
 

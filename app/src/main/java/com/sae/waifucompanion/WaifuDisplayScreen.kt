@@ -359,3 +359,32 @@ fun forwardSaeCoreResponseToWebView(
     }
 }
 
+fun sendSttToSaeWebView(webView: WebView, transcript: String) {
+    val clean = transcript.trim()
+    if (clean.isEmpty()) return
+
+    val quoted = org.json.JSONObject.quote(clean)
+    val js = """
+        (function(text) {
+            if (typeof window.saeReceiveSTT === 'function') {
+                window.saeReceiveSTT(text);
+                return;
+            }
+            if (window.sae && typeof window.sae.sendMessage === 'function') {
+                window.sae.sendMessage(text);
+                return;
+            }
+            var input = document.getElementById('chat-input');
+            var send = document.getElementById('chat-send');
+            if (input && send) {
+                input.value = text;
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+                send.click();
+            }
+        })($quoted);
+    """.trimIndent()
+
+    webView.post {
+        webView.evaluateJavascript(js, null)
+    }
+}

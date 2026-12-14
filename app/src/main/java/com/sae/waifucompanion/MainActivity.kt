@@ -118,7 +118,13 @@ class MainActivity : ComponentActivity() {
             val lifecycleOwner = LocalLifecycleOwner.current
 
             LaunchedEffect(selectedEngineId) {
-                speechController.selectEngine(selectedEngineId)
+                val chosen = speechController.registry.getById(selectedEngineId)
+                val resolvedId = if (chosen != null && chosen.isRuntimeAvailable()) {
+                    chosen.engineId
+                } else {
+                    speechController.registry.defaultFactory().engineId
+                }
+                speechController.selectEngine(resolvedId)
             }
 
             LaunchedEffect(Unit) {
@@ -429,8 +435,17 @@ fun MainAppScaffold(
                 assistantTurn = assistantTurn,
                 pendingTranscript = pendingTranscript,
                 saeCoreConfig = saeCoreConfig,
-                onSendFinalTranscript = { turnId, text, config ->
-                    saeCoreClient.sendFinalizedTranscript(turnId, text, config)
+                onSendFinalTranscript = { _, text, _ ->
+                    val webView = currentWebView
+                    if (webView != null) {
+                        sendSttToSaeWebView(webView, text)
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "Companion WebView is not ready yet.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 },
                 onRetryPending = { saeCoreClient.retryPendingTranscript() },
                 onDiscardPending = { saeCoreClient.discardPendingTranscript() },

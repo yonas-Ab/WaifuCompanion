@@ -17,7 +17,9 @@ data class EngineCapabilities(
     val sampleRateHz: Int = 16000,
     val supportedLanguages: List<String> = listOf("en"),
     val supportsStreamingPartials: Boolean = true,
-    val isOfflineCapable: Boolean = true
+    val isOfflineCapable: Boolean = true,
+    val usesExternalAudioCapture: Boolean = true,
+    val requiresLocalModel: Boolean = true
 )
 
 data class SpeechConfig(
